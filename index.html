@@ -1,0 +1,1335 @@
+<!DOCTYPE html>
+<html lang="so" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Mahad AI E-Note & Grade</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --bg-card: #131c31;
+      --bg-soft: #1c2842;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #263451;
+      --accent: #3b82f6;
+      --accent-2: #6366f1;
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --yellow: #f59e0b;
+      --yellow-bg: rgba(245, 158, 11, 0.14);
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+
+    [data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-card: #ffffff;
+      --bg-soft: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --accent: #2563eb;
+      --accent-2: #4f46e5;
+      --red: #dc2626;
+      --red-bg: rgba(220, 38, 38, 0.11);
+      --yellow: #d97706;
+      --yellow-bg: rgba(217, 119, 6, 0.13);
+      --green: #059669;
+      --green-bg: rgba(5, 150, 105, 0.12);
+      --shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 84px;
+      min-height: 100vh;
+      transition: background 0.2s, color 0.2s;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-logo {
+      width: 36px; height: 36px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; color: #fff; font-size: 16px;
+    }
+    .brand-title { font-size: 15px; font-weight: 800; line-height: 1.15; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+
+    .theme-btn {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 8px 11px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .container { padding: 14px; max-width: 720px; margin: 0 auto; }
+    .section { display: none; }
+    .section.active { display: block; animation: fadeIn 0.18s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 12px;
+      box-shadow: var(--shadow);
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 10px; gap: 8px;
+    }
+    .card-title { font-size: 14px; font-weight: 800; }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    /* Status Banners (3 colors) */
+    .status-banner {
+      border-radius: 16px;
+      padding: 16px;
+      margin-bottom: 12px;
+      border: 1.5px solid var(--border);
+    }
+    .status-red { background: var(--red-bg); border-color: var(--red); }
+    .status-yellow { background: var(--yellow-bg); border-color: var(--yellow); }
+    .status-green { background: var(--green-bg); border-color: var(--green); }
+    .status-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .status-score { font-size: 28px; font-weight: 900; letter-spacing: -0.5px; }
+    .status-emoji { font-size: 36px; line-height: 1; }
+    .status-label { font-size: 13px; font-weight: 800; margin-top: 6px; }
+
+    .progress-track {
+      width: 100%; height: 9px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.22);
+      overflow: hidden; margin-top: 10px;
+    }
+    .progress-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease; }
+    .fill-red { background: var(--red); }
+    .fill-yellow { background: var(--yellow); }
+    .fill-green { background: var(--green); }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .stat-box {
+      background: var(--bg-soft);
+      border-radius: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+    }
+    .stat-k { font-size: 11px; color: var(--muted); font-weight: 600; }
+    .stat-v { font-size: 14px; font-weight: 800; margin-top: 4px; word-break: break-word; }
+
+    .btn {
+      border: none;
+      border-radius: 11px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: opacity 0.15s, transform 0.1s;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; }
+    .btn-soft { background: var(--bg-soft); color: var(--text); border: 1px solid var(--border); }
+    .btn-danger { background: var(--red-bg); color: var(--red); border: 1px solid var(--red); }
+    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .btn-full { width: 100%; }
+
+    .input, .select, .textarea {
+      width: 100%;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+    }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); }
+    .textarea { min-height: 110px; resize: vertical; }
+
+    .chips { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 7px; padding-bottom: 6px; scrollbar-width: none; }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip {
+      flex: 0 0 auto;
+      padding: 7px 12px;
+      border-radius: 999px;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+    .exam-tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; }
+    .exam-tab {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 8px 4px;
+      font-size: 11px;
+      font-weight: 800;
+      text-align: center;
+      cursor: pointer;
+    }
+    .exam-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+    .grade-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 0; border-bottom: 1px solid var(--border); gap: 10px;
+    }
+    .grade-row:last-child { border-bottom: none; }
+    .grade-name { font-size: 13px; font-weight: 700; flex: 1; }
+    .grade-input-wrap { display: flex; align-items: center; gap: 6px; }
+    .grade-input { width: 72px; text-align: center; padding: 7px; font-weight: 800; }
+    .badge {
+      display: inline-block; padding: 3px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 800;
+    }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-yellow { background: var(--yellow-bg); color: var(--yellow); }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+
+    .weak-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--red-bg); border: 1px solid rgba(239, 68, 68, 0.35);
+      border-radius: 12px; padding: 10px; margin-top: 8px;
+    }
+    .weak-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+    .note-item, .pdf-item {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    .note-title { font-size: 14px; font-weight: 800; margin-bottom: 4px; }
+    .note-preview { font-size: 12px; color: var(--muted); white-space: pre-wrap; max-height: 74px; overflow: hidden; }
+    .note-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; align-items: center; }
+    .tag-pill {
+      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: rgba(99, 102, 241, 0.18); color: #818cf8;
+    }
+    [data-theme="light"] .tag-pill { color: #4338ca; }
+
+    .timer-display {
+      font-size: 32px; font-weight: 900; text-align: center;
+      font-variant-numeric: tabular-nums; margin: 8px 0;
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .mt-8 { margin-top: 8px; }
+    .mt-12 { margin-top: 12px; }
+
+    canvas.chart-canvas { width: 100%; height: 190px; display: block; border-radius: 10px; }
+    canvas.report-canvas { width: 100%; border-radius: 12px; border: 1px solid var(--border); display: block; }
+
+    /* Bottom Navigation */
+    .bottom-nav {
+      position: fixed;
+      bottom: 0; left: 0; right: 0; z-index: 40;
+      background: var(--bg-card);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+    }
+    .nav-btn {
+      background: none; border: none; color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; gap: 3px;
+      font-size: 11px; font-weight: 700; padding: 6px 4px; cursor: pointer;
+      border-radius: 10px;
+    }
+    .nav-btn .ico { font-size: 19px; line-height: 1; }
+    .nav-btn.active { color: var(--accent); background: rgba(59, 130, 246, 0.1); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 60;
+      background: rgba(0, 0, 0, 0.65);
+      display: none; align-items: flex-end; justify-content: center;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 680px; max-height: 88vh; overflow-y: auto;
+      background: var(--bg-card); border-radius: 20px 20px 0 0;
+      padding: 16px; border-top: 1px solid var(--border);
+    }
+
+    .toast {
+      position: fixed; top: 68px; left: 50%; transform: translateX(-50%);
+      z-index: 80; background: #0f172a; color: #fff;
+      padding: 10px 16px; border-radius: 12px; font-size: 13px; font-weight: 700;
+      border: 1px solid #334155; box-shadow: var(--shadow);
+      display: none; max-width: 90%; text-align: center;
+    }
+    .toast.show { display: block; }
+
+    .empty { text-align: center; padding: 24px 12px; color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">M</div>
+      <div>
+        <div class="brand-title">Mahad AI E-Note & Grade</div>
+        <div class="brand-sub" id="userGreeting">12-ka Maado • Arday</div>
+      </div>
+    </div>
+    <button class="theme-btn" id="themeToggle" onclick="toggleTheme()">☀️ Light</button>
+  </header>
+
+  <div id="toast" class="toast"></div>
+
+  <main class="container">
+    <!-- ==================== 1. HOME / DASHBOARD ==================== -->
+    <section id="sec-home" class="section active">
+      <div id="overallBanner" class="status-banner status-red">
+        <div class="status-top">
+          <div>
+            <div class="muted">Wadarta 4-ta Imtixaan (12 Maado)</div>
+            <div class="status-score" id="overallScoreText">0 / 1200</div>
+          </div>
+          <div class="status-emoji" id="overallEmoji">😱</div>
+        </div>
+        <div class="status-label" id="overallStatusLabel">Geli dhibcahaaga si qiimayntu u bilaabanto</div>
+        <div class="progress-track">
+          <div id="overallBar" class="progress-fill fill-red" style="width:0%"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="stat-box">
+          <div class="stat-k">🏆 Maadada Ugu Sarraysa</div>
+          <div class="stat-v" id="bestSubText">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">📉 Maadada Ugu Hoosaysa</div>
+          <div class="stat-v" id="worstSubText">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">🎯 Dhibcaha Baasidda (600)</div>
+          <div class="stat-v" id="passRemainText">600 dhiman</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">🚀 Hadafkaaga (<span id="goalTargetNum">600</span>)</div>
+          <div class="stat-v" id="goalRemainText">600 dhiman</div>
+        </div>
+      </div>
+
+      <!-- Weak Subjects Alert -->
+      <div class="card mt-12">
+        <div class="card-head">
+          <div class="card-title">⚠️ Maadooyinka aad ku Liidato (&lt;50%)</div>
+          <span class="badge badge-red" id="weakCountBadge">0</span>
+        </div>
+        <div id="weakSubjectsList" class="muted">Weli ma jirto maado ka hoosaysa 50% ama dhibco lama gelin.</div>
+      </div>
+
+      <!-- Exam Countdown -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">📅 Tirinta Maalmaha Imtixaanka</div>
+          <button class="btn btn-soft btn-sm" onclick="openCountdownModal()">✏️ Beddel</button>
+        </div>
+        <div id="countdownBox" class="row-between">
+          <div>
+            <div style="font-weight:800;font-size:15px" id="cdExamName">Imtixaanka Xiga</div>
+            <div class="muted" id="cdExamDate">Taariikh lama dooran</div>
+          </div>
+          <div style="text-align:right">
+            <div style="font-size:24px;font-weight:900;color:var(--accent)" id="cdDaysLeft">—</div>
+            <div class="muted">maalmood</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Study Timer -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">⏱️ Study Timer (Wax-akhris)</div>
+          <div class="row">
+            <button class="btn btn-soft btn-sm" onclick="setTimerMinutes(25)">25m</button>
+            <button class="btn btn-soft btn-sm" onclick="setTimerMinutes(45)">45m</button>
+          </div>
+        </div>
+        <div class="timer-display" id="timerDisplay">25:00</div>
+        <div class="row">
+          <button class="btn btn-primary btn-full" id="timerStartBtn" onclick="toggleTimer()">▶️ Bilow</button>
+          <button class="btn btn-soft" onclick="resetTimer()">🔄</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. GRADES ==================== -->
+    <section id="sec-grades" class="section">
+      <div class="exam-tabs">
+        <button class="exam-tab active" data-exam="shahriga1" onclick="selectExam('shahriga1')">Shahriga 1<br><small>20%</small></button>
+        <button class="exam-tab" data-exam="nisfi" onclick="selectExam('nisfi')">Nisfi<br><small>30%</small></button>
+        <button class="exam-tab" data-exam="shahriga2" onclick="selectExam('shahriga2')">Shahriga 2<br><small>20%</small></button>
+        <button class="exam-tab" data-exam="final" onclick="selectExam('final')">Final<br><small>30%</small></button>
+        <button class="exam-tab" data-exam="total" onclick="selectExam('total')">Iskudar<br><small>100%</small></button>
+      </div>
+
+      <div id="examSummaryCard" class="status-banner status-red">
+        <div class="status-top">
+          <div>
+            <div class="muted" id="examSummaryTitle">Shahriga 1aad (20%)</div>
+            <div class="status-score" id="examSummaryScore">0 / 240</div>
+          </div>
+          <div class="status-emoji" id="examSummaryEmoji">😱</div>
+        </div>
+        <div class="status-label" id="examSummaryText">Xadka baasidda: 120+</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title" id="gradeListTitle">Dhibcaha 12-ka Maado</div>
+          <span class="muted" id="gradeMaxHint">Ugu badnaan: 20</span>
+        </div>
+        <div id="gradesList"></div>
+        <button id="saveGradesBtn" class="btn btn-primary btn-full mt-12" onclick="saveCurrentExamGrades()">💾 Kaydi Dhibcaha</button>
+      </div>
+
+      <!-- Custom Goal Calculator -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🎯 Hadafkaaga (Target Calculator)</div>
+        </div>
+        <div class="row">
+          <input id="goalInput" type="number" min="600" max="1200" class="input" placeholder="Tusaale: 950" />
+          <button class="btn btn-primary" onclick="saveGoal()">Kaydi</button>
+        </div>
+        <div id="targetCalcResult" class="muted mt-8"></div>
+      </div>
+
+      <!-- Progress Chart -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">📈 Garaafka Horumarka (4-ta Imtixaan)</div>
+        </div>
+        <canvas id="progressChart" class="chart-canvas"></canvas>
+      </div>
+
+      <!-- Shareable Report Card -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🪪 Warqadda Natiijada (Report Card)</div>
+          <button class="btn btn-soft btn-sm" onclick="renderReportCard()">🔄 Cusboonaysii</button>
+        </div>
+        <canvas id="reportCanvas" class="report-canvas" width="760" height="980"></canvas>
+        <div class="row mt-12">
+          <button class="btn btn-primary btn-full" onclick="sendReportToTelegram()">📤 Chat-ka Telegram u dir</button>
+          <button class="btn btn-soft" onclick="downloadReportCard()">⬇️ PNG</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. E-NOTES VAULT ==================== -->
+    <section id="sec-notes" class="section">
+      <div class="row-between" style="margin-bottom:10px">
+        <div style="font-size:16px;font-weight:800">📓 E-Notes Vault</div>
+        <button class="btn btn-primary btn-sm" onclick="openNoteModal()">➕ Qoraal Cusub</button>
+      </div>
+
+      <input id="noteSearch" class="input" placeholder="🔍 Raadi cinwaan, jawaab, ama #tag..." oninput="renderNotes()" />
+
+      <div class="chips mt-8" id="noteSubjectChips"></div>
+      <div class="chips" id="noteTagChips"></div>
+
+      <div id="notesList" class="mt-8"></div>
+    </section>
+
+    <!-- ==================== 4. PDF LIBRARY ==================== -->
+    <section id="sec-library" class="section">
+      <div class="row-between" style="margin-bottom:10px">
+        <div style="font-size:16px;font-weight:800">📚 PDF Library & Imtixaanno</div>
+      </div>
+
+      <div class="chips" id="pdfClassChips"></div>
+      <div class="row mt-8" style="margin-bottom:8px">
+        <button class="btn btn-primary btn-full btn-sm" id="catBookBtn" onclick="setPdfCategory('book')">📖 Buugaagta (PDF)</button>
+        <button class="btn btn-soft btn-full btn-sm" id="catExamBtn" onclick="setPdfCategory('past_exam')">📝 Imtixaanno Hore</button>
+      </div>
+      <div class="chips" id="pdfSubjectChips"></div>
+
+      <div id="pdfList" class="mt-8"></div>
+
+      <div class="card mt-12">
+        <div class="card-title">📤 Ma haysaa buug ama imtixaan kaa maqan?</div>
+        <p class="muted mt-8">Chat-ka bot-ka gudihiisa ku qor <b>/submit</b> oo soo dir PDF-ka ama sawirka si maamuluhu u ansixiyo oo Library-ga ugu daro.</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- BOTTOM NAV -->
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-sec="home" onclick="switchTab('home')"><span class="ico">🏠</span>Guud</button>
+    <button class="nav-btn" data-sec="grades" onclick="switchTab('grades')"><span class="ico">📊</span>Dhibco</button>
+    <button class="nav-btn" data-sec="notes" onclick="switchTab('notes')"><span class="ico">📓</span>Notes</button>
+    <button class="nav-btn" data-sec="library" onclick="switchTab('library')"><span class="ico">📚</span>PDF</button>
+  </nav>
+
+  <!-- NOTE MODAL (ADD / EDIT / VIEW) -->
+  <div id="noteModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-head">
+        <div class="card-title" id="noteModalTitle">➕ Qoraal Cusub</div>
+        <button class="btn btn-soft btn-sm" onclick="closeModal('noteModal')">✖️</button>
+      </div>
+      <input type="hidden" id="editNoteId" />
+      <label class="muted">Maadada</label>
+      <select id="noteSubjectInput" class="select mt-8"></select>
+      <label class="muted mt-12" style="display:block">Cinwaanka</label>
+      <input id="noteTitleInput" class="input mt-8" placeholder="Tusaale: Physics Unit 3 - Newton Laws" />
+      <label class="muted mt-12" style="display:block">Tags (taabo si aad ugu darto)</label>
+      <div class="row mt-8" style="flex-wrap:wrap">
+        <button type="button" class="btn btn-soft btn-sm" onclick="appendTag('#Imtixaan')">#Imtixaan</button>
+        <button type="button" class="btn btn-soft btn-sm" onclick="appendTag('#Qaacido')">#Qaacido</button>
+        <button type="button" class="btn btn-soft btn-sm" onclick="appendTag('#Adag')">#Adag</button>
+      </div>
+      <input id="noteTagsInput" class="input mt-8" placeholder="#Imtixaan #Qaacido" />
+      <label class="muted mt-12" style="display:block">Qoraalka / Jawaabta</label>
+      <textarea id="noteContentInput" class="textarea mt-8" placeholder="Halkan ku qor jawaabta ama sharaxaadda..."></textarea>
+      <button class="btn btn-primary btn-full mt-12" onclick="saveNote()">💾 Kaydi Qoraalka</button>
+    </div>
+  </div>
+
+  <!-- COUNTDOWN MODAL -->
+  <div id="countdownModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-head">
+        <div class="card-title">📅 Deji Taariikhda Imtixaanka</div>
+        <button class="btn btn-soft btn-sm" onclick="closeModal('countdownModal')">✖️</button>
+      </div>
+      <label class="muted">Magaca Imtixaanka</label>
+      <input id="cdNameInput" class="input mt-8" placeholder="Tusaale: Nisfi / Final Exam" />
+      <label class="muted mt-12" style="display:block">Taariikhda</label>
+      <input id="cdDateInput" type="date" class="input mt-8" />
+      <button class="btn btn-primary btn-full mt-12" onclick="saveCountdown()">💾 Kaydi</button>
+    </div>
+  </div>
+
+  <script>
+    const SUBJECTS = [
+      "Tarbiyo", "Somali", "Arabic", "English",
+      "Mathematics", "Physics", "Chemistry", "Biology",
+      "History", "Geography", "Business", "Technology"
+    ];
+
+    const EXAMS = {
+      shahriga1: { label: "Shahriga 1aad (20%)", short: "Shahriga 1", perSub: 20, totalMax: 240, pass: 120, yellowMax: 160 },
+      nisfi:     { label: "Nisfi (30%)",         short: "Nisfi",      perSub: 30, totalMax: 360, pass: 180, yellowMax: 240 },
+      shahriga2: { label: "Shahriga 2aad (20%)", short: "Shahriga 2", perSub: 20, totalMax: 240, pass: 120, yellowMax: 160 },
+      final:     { label: "Final Exam (30%)",    short: "Final",      perSub: 30, totalMax: 360, pass: 180, yellowMax: 240 }
+    };
+
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) { tg.ready(); tg.expand(); }
+
+    let STATE = {
+      user: { id: 0, first_name: "Arday", is_admin: false },
+      settings: { theme: localStorage.getItem("mahad_theme") || "dark", goal_score: 600, exam_name: "Imtixaanka Xiga", exam_date: "" },
+      notes: [],
+      grades: { shahriga1: {}, nisfi: {}, shahriga2: {}, final: {} },
+      pdfs: [],
+      currentExam: "shahriga1",
+      noteFilterSub: "Dhammaan",
+      noteFilterTag: "",
+      pdfFilterClass: "Dhammaan",
+      pdfFilterCat: "book",
+      pdfFilterSub: "Dhammaan"
+    };
+
+    // Study Timer state
+    let timerTotalSec = 25 * 60;
+    let timerLeftSec = 25 * 60;
+    let timerInterval = null;
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    async function api(path, options = {}) {
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Telegram-Init-Data": tg ? (tg.initData || "") : "",
+        ...(options.headers || {})
+      };
+      const resp = await fetch(path, { ...options, headers });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    function applyTheme(theme) {
+      const t = theme === "light" ? "light" : "dark";
+      STATE.settings.theme = t;
+      document.documentElement.setAttribute("data-theme", t);
+      localStorage.setItem("mahad_theme", t);
+      document.getElementById("themeToggle").textContent = t === "dark" ? "☀️ Light" : "🌙 Dark";
+      if (tg && tg.setHeaderColor) {
+        try { tg.setHeaderColor(t === "dark" ? "#131c31" : "#ffffff"); } catch (_) {}
+      }
+      renderProgressChart();
+    }
+
+    async function toggleTheme() {
+      const next = STATE.settings.theme === "dark" ? "light" : "dark";
+      applyTheme(next);
+      try { await api("/api/settings", { method: "POST", body: JSON.stringify({ theme: next }) }); } catch (_) {}
+    }
+
+    function switchTab(sec) {
+      document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
+      document.getElementById(`sec-${sec}`).classList.add("active");
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
+      if (sec === "grades") {
+        renderExamUI();
+        setTimeout(() => { renderProgressChart(); renderReportCard(); }, 60);
+      } else if (sec === "notes") {
+        renderNotes();
+      } else if (sec === "library") {
+        renderLibrary();
+      } else {
+        renderDashboard();
+      }
+    }
+
+    function jumpToSubjectNotes(subject) {
+      STATE.noteFilterSub = subject;
+      STATE.noteFilterTag = "";
+      renderNoteChips();
+      switchTab("notes");
+    }
+
+    function jumpToSubjectPdf(subject) {
+      STATE.pdfFilterSub = subject;
+      renderLibraryChips();
+      switchTab("library");
+    }
+
+    // ==================== GRADE CALCULATIONS ====================
+    function getOverallStatus(score) {
+      if (score < 600) return { cls: "status-red", fill: "fill-red", badge: "badge-red", emoji: "😱", label: "Khatar (Ka hooseeya 600) — Dedaal degdeg ah!", color: "#ef4444" };
+      if (score <= 800) return { cls: "status-yellow", fill: "fill-yellow", badge: "badge-yellow", emoji: "💪", label: "Dhexdhexaad (600–800) — Waad baastay, kor u sii qaad!", color: "#f59e0b" };
+      return { cls: "status-green", fill: "fill-green", badge: "badge-green", emoji: "🏆", label: "Guul Weyn (801–1200) — Hambalyo!", color: "#10b981" };
+    }
+
+    function getExamStatus(examKey, score) {
+      const ex = EXAMS[examKey];
+      if (score < ex.pass) return { cls: "status-red", emoji: "😱", label: `Digniin: Waxaa laga rabaa ${ex.pass}+ (Waa lagu dhacaa <${ex.pass})` };
+      if (score <= ex.yellowMax) return { cls: "status-yellow", emoji: "💪", label: `Dhexdhexaad: Waad baastay (${ex.pass}–${ex.yellowMax}), sii kordhi!` };
+      return { cls: "status-green", emoji: "🏆", label: `Guul Weyn! (${ex.yellowMax + 1}–${ex.totalMax})` };
+    }
+
+    function computeAnalytics() {
+      const examTotals = {};
+      const enteredExams = [];
+      for (const k of Object.keys(EXAMS)) {
+        const map = STATE.grades[k] || {};
+        let sum = 0, hasAny = false;
+        for (const s of SUBJECTS) {
+          if (map[s] !== undefined && map[s] !== null && map[s] !== "") {
+            sum += Number(map[s]) || 0;
+            hasAny = true;
+          }
+        }
+        examTotals[k] = Number(sum.toFixed(1));
+        if (hasAny) enteredExams.push(k);
+      }
+
+      const subjectTotals = {};
+      const subjectEnteredMax = {};
+      let overallTotal = 0;
+      for (const s of SUBJECTS) {
+        let sSum = 0, sMax = 0;
+        for (const k of Object.keys(EXAMS)) {
+          const v = STATE.grades[k]?.[s];
+          if (v !== undefined && v !== null && v !== "") {
+            sSum += Number(v) || 0;
+            sMax += EXAMS[k].perSub;
+          }
+        }
+        subjectTotals[s] = Number(sSum.toFixed(1));
+        subjectEnteredMax[s] = sMax;
+        overallTotal += sSum;
+      }
+      overallTotal = Number(overallTotal.toFixed(1));
+
+      const withData = SUBJECTS.filter(s => subjectEnteredMax[s] > 0);
+      let best = null, worst = null;
+      const weakList = [];
+      for (const s of withData) {
+        const pct = (subjectTotals[s] / subjectEnteredMax[s]) * 100;
+        if (!best || pct > best.pct) best = { subject: s, score: subjectTotals[s], max: subjectEnteredMax[s], pct };
+        if (!worst || pct < worst.pct) worst = { subject: s, score: subjectTotals[s], max: subjectEnteredMax[s], pct };
+        if (pct < 50) weakList.push({ subject: s, score: subjectTotals[s], max: subjectEnteredMax[s], pct });
+      }
+      weakList.sort((a, b) => a.pct - b.pct);
+
+      const remainingMax = Object.keys(EXAMS)
+        .filter(k => !enteredExams.includes(k))
+        .reduce((acc, k) => acc + EXAMS[k].totalMax, 0);
+
+      return { examTotals, enteredExams, subjectTotals, subjectEnteredMax, overallTotal, best, worst, weakList, remainingMax };
+    }
+
+    function renderDashboard() {
+      const a = computeAnalytics();
+      const st = getOverallStatus(a.overallTotal);
+
+      const banner = document.getElementById("overallBanner");
+      banner.className = `status-banner ${st.cls}`;
+      document.getElementById("overallScoreText").textContent = `${a.overallTotal} / 1200`;
+      document.getElementById("overallEmoji").textContent = st.emoji;
+      document.getElementById("overallStatusLabel").textContent = st.label;
+      const bar = document.getElementById("overallBar");
+      bar.className = `progress-fill ${st.fill}`;
+      bar.style.width = `${Math.min(100, (a.overallTotal / 1200) * 100)}%`;
+
+      document.getElementById("bestSubText").textContent = a.best ? `${a.best.subject} (${a.best.score}/${a.best.max})` : "—";
+      document.getElementById("worstSubText").textContent = a.worst ? `${a.worst.subject} (${a.worst.score}/${a.worst.max})` : "—";
+
+      const passDiff = Math.max(0, Number((600 - a.overallTotal).toFixed(1)));
+      document.getElementById("passRemainText").textContent = passDiff === 0 ? "✅ Waad dhaaftay!" : `${passDiff} dhibcood`;
+
+      const goal = Number(STATE.settings.goal_score || 600);
+      document.getElementById("goalTargetNum").textContent = goal;
+      const goalDiff = Math.max(0, Number((goal - a.overallTotal).toFixed(1)));
+      document.getElementById("goalRemainText").textContent = goalDiff === 0 ? "🎉 Waad gaartay!" : `${goalDiff} dhibcood`;
+
+      // Weak subjects
+      document.getElementById("weakCountBadge").textContent = `${a.weakList.length} maado`;
+      const weakBox = document.getElementById("weakSubjectsList");
+      if (!a.weakList.length) {
+        weakBox.innerHTML = `<div class="muted">${a.enteredExams.length ? "🎉 Hambalyo! Ma jirto maado ka hoosaysa 50%." : "Geli dhibcahaaga qaybta 📊 Dhibco si aan u ogaanno maadooyinka aad ku liidato."}</div>`;
+      } else {
+        weakBox.innerHTML = a.weakList.map(w => `
+          <div class="weak-item">
+            <div>
+              <div style="font-weight:800;font-size:13px">${esc(w.subject)}</div>
+              <div class="muted">${w.score} / ${w.max} (${Math.round(w.pct)}%)</div>
+            </div>
+            <div class="weak-actions">
+              <button class="btn btn-soft btn-sm" onclick="jumpToSubjectNotes('${esc(w.subject)}')">📓 Notes</button>
+              <button class="btn btn-primary btn-sm" onclick="jumpToSubjectPdf('${esc(w.subject)}')">📚 PDF</button>
+            </div>
+          </div>
+        `).join("");
+      }
+
+      renderCountdown();
+    }
+
+    function renderCountdown() {
+      const name = STATE.settings.exam_name || "Imtixaanka Xiga";
+      const dateStr = STATE.settings.exam_date || "";
+      document.getElementById("cdExamName").textContent = name;
+      if (!dateStr) {
+        document.getElementById("cdExamDate").textContent = "Taabo 'Beddel' si aad taariikhda u geliso";
+        document.getElementById("cdDaysLeft").textContent = "—";
+        return;
+      }
+      const target = new Date(dateStr + "T00:00:00");
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const diff = Math.ceil((target - today) / 86400000);
+      document.getElementById("cdExamDate").textContent = `Taariikh: ${dateStr}`;
+      document.getElementById("cdDaysLeft").textContent = diff > 0 ? diff : (diff === 0 ? "Maanta!" : "Dhaafay");
+    }
+
+    function openCountdownModal() {
+      document.getElementById("cdNameInput").value = STATE.settings.exam_name || "Imtixaanka Xiga";
+      document.getElementById("cdDateInput").value = STATE.settings.exam_date || "";
+      document.getElementById("countdownModal").classList.add("open");
+    }
+
+    async function saveCountdown() {
+      const exam_name = document.getElementById("cdNameInput").value.trim() || "Imtixaanka Xiga";
+      const exam_date = document.getElementById("cdDateInput").value || null;
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify({ exam_name, exam_date }) });
+        STATE.settings.exam_name = exam_name;
+        STATE.settings.exam_date = exam_date || "";
+        renderCountdown();
+        closeModal("countdownModal");
+        showToast("✅ Taariikhda imtixaanka waa la kaydiyay!");
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    // ==================== STUDY TIMER ====================
+    function updateTimerDisplay() {
+      const m = String(Math.floor(timerLeftSec / 60)).padStart(2, "0");
+      const s = String(timerLeftSec % 60).padStart(2, "0");
+      document.getElementById("timerDisplay").textContent = `${m}:${s}`;
+    }
+    function setTimerMinutes(mins) {
+      clearInterval(timerInterval); timerInterval = null;
+      timerTotalSec = mins * 60; timerLeftSec = timerTotalSec;
+      document.getElementById("timerStartBtn").textContent = "▶️ Bilow";
+      updateTimerDisplay();
+    }
+    function toggleTimer() {
+      if (timerInterval) {
+        clearInterval(timerInterval); timerInterval = null;
+        document.getElementById("timerStartBtn").textContent = "▶️ Sii wad";
+        return;
+      }
+      document.getElementById("timerStartBtn").textContent = "⏸️ Hakad";
+      timerInterval = setInterval(() => {
+        timerLeftSec--;
+        updateTimerDisplay();
+        if (timerLeftSec <= 0) {
+          clearInterval(timerInterval); timerInterval = null;
+          document.getElementById("timerStartBtn").textContent = "▶️ Bilow";
+          showToast("🎉 Waqtiga wax-akhriska wuu dhammaaday! Naso 5 daqiiqo.");
+        }
+      }, 1000);
+    }
+    function resetTimer() { setTimerMinutes(Math.round(timerTotalSec / 60)); }
+
+    // ==================== GRADES TAB ====================
+    function selectExam(key) {
+      STATE.currentExam = key;
+      document.querySelectorAll(".exam-tab").forEach(t => t.classList.toggle("active", t.dataset.exam === key));
+      renderExamUI();
+    }
+
+    function renderExamUI() {
+      const key = STATE.currentExam;
+      const a = computeAnalytics();
+      const list = document.getElementById("gradesList");
+      const saveBtn = document.getElementById("saveGradesBtn");
+      const card = document.getElementById("examSummaryCard");
+
+      if (key === "total") {
+        const st = getOverallStatus(a.overallTotal);
+        card.className = `status-banner ${st.cls}`;
+        document.getElementById("examSummaryTitle").textContent = "Iskudar Guud (4-ta Imtixaan)";
+        document.getElementById("examSummaryScore").textContent = `${a.overallTotal} / 1200`;
+        document.getElementById("examSummaryEmoji").textContent = st.emoji;
+        document.getElementById("examSummaryText").textContent = st.label;
+        document.getElementById("gradeListTitle").textContent = "Iskudarka Maado Kasta (100)";
+        document.getElementById("gradeMaxHint").textContent = "12 × 100 = 1200";
+        saveBtn.style.display = "none";
+
+        list.innerHTML = SUBJECTS.map(s => {
+          const val = a.subjectTotals[s] || 0;
+          const bCls = val < 50 ? "badge-red" : (val <= 66.7 ? "badge-yellow" : "badge-green");
+          return `
+            <div class="grade-row">
+              <div class="grade-name">${esc(s)}</div>
+              <span class="badge ${bCls}">${val} / 100</span>
+            </div>
+          `;
+        }).join("");
+      } else {
+        const ex = EXAMS[key];
+        const sum = a.examTotals[key] || 0;
+        const st = getExamStatus(key, sum);
+        card.className = `status-banner ${st.cls}`;
+        document.getElementById("examSummaryTitle").textContent = ex.label;
+        document.getElementById("examSummaryScore").textContent = `${sum} / ${ex.totalMax}`;
+        document.getElementById("examSummaryEmoji").textContent = st.emoji;
+        document.getElementById("examSummaryText").textContent = st.label;
+        document.getElementById("gradeListTitle").textContent = `Geli Dhibcaha — ${ex.short}`;
+        document.getElementById("gradeMaxHint").textContent = `Maadadiiba: 0–${ex.perSub}`;
+        saveBtn.style.display = "inline-flex";
+
+        const map = STATE.grades[key] || {};
+        list.innerHTML = SUBJECTS.map((s, idx) => {
+          const val = map[s] !== undefined && map[s] !== null ? map[s] : "";
+          const num = Number(val);
+          const half = ex.perSub / 2;
+          const badge = val === "" ? "" : (num < half ? `<span class="badge badge-red">Hoos</span>` : `<span class="badge badge-green">Fiican</span>`);
+          return `
+            <div class="grade-row">
+              <div class="grade-name">${idx + 1}. ${esc(s)} ${badge}</div>
+              <div class="grade-input-wrap">
+                <input type="number" step="0.5" min="0" max="${ex.perSub}" class="input grade-input"
+                  data-subject="${esc(s)}" value="${esc(val)}" placeholder="0" />
+                <span class="muted">/ ${ex.perSub}</span>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      renderTargetCalculator(a);
+    }
+
+    function renderTargetCalculator(a) {
+      const goal = Number(STATE.settings.goal_score || 600);
+      document.getElementById("goalInput").value = goal;
+      const box = document.getElementById("targetCalcResult");
+      const needed = Number((goal - a.overallTotal).toFixed(1));
+      if (needed <= 0) {
+        box.innerHTML = `🎉 <b>Hambalyo!</b> Hadafkaagii <b>${goal}</b> hore ayaad u gaartay (${a.overallTotal}/1200).`;
+        return;
+      }
+      if (a.remainingMax <= 0) {
+        box.innerHTML = `Dhammaan 4-ta imtixaan way ku jiraan. Waxaa hadafka <b>${goal}</b> kaa dhiman <b>${needed}</b> dhibcood.`;
+        return;
+      }
+      if (needed > a.remainingMax) {
+        box.innerHTML = `⚠️ Hadafka <b>${goal}</b> wuu ka badan yahay dhibcaha haray (${a.remainingMax}). Ugu badnaan waxaad gaari kartaa <b>${a.overallTotal + a.remainingMax}</b>.`;
+        return;
+      }
+      const remainingExamsCount = 4 - a.enteredExams.length;
+      const pctNeeded = Math.round((needed / a.remainingMax) * 100);
+      const perSubjectTotal = (needed / 12).toFixed(1);
+      box.innerHTML = `Si aad u gaarto <b>${goal}</b>, waxaad u baahan tahay <b>${needed} dhibcood</b> oo kale (${pctNeeded}% imtixaannada haray — celcelis ahaan <b>${perSubjectTotal} dhibcood</b> maadadiiba ${remainingExamsCount}-ka imtixaan ee haray).`;
+    }
+
+    async function saveGoal() {
+      const val = Math.max(600, Math.min(1200, parseInt(document.getElementById("goalInput").value || "600", 10)));
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify({ goal_score: val }) });
+        STATE.settings.goal_score = val;
+        renderDashboard();
+        renderTargetCalculator(computeAnalytics());
+        showToast(`🎯 Hadafka cusub (${val}) waa la kaydiyay!`);
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    async function saveCurrentExamGrades() {
+      const key = STATE.currentExam;
+      if (key === "total") return;
+      const maxVal = EXAMS[key].perSub;
+      const scores = {};
+      document.querySelectorAll("#gradesList input[data-subject]").forEach(inp => {
+        const raw = inp.value.trim();
+        if (raw !== "") {
+          let num = parseFloat(raw);
+          if (isNaN(num) || num < 0) num = 0;
+          if (num > maxVal) num = maxVal;
+          scores[inp.dataset.subject] = num;
+        }
+      });
+      const btn = document.getElementById("saveGradesBtn");
+      btn.disabled = true; btn.textContent = "⏳ Waa la kaydinayaa...";
+      try {
+        await api("/api/grades", { method: "POST", body: JSON.stringify({ exam_type: key, scores }) });
+        STATE.grades[key] = { ...STATE.grades[key], ...scores };
+        renderDashboard();
+        renderExamUI();
+        renderProgressChart();
+        renderReportCard();
+        showToast("✅ Dhibcaha waa la kaydiyay!");
+      } catch (e) {
+        showToast("❌ " + e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = "💾 Kaydi Dhibcaha";
+      }
+    }
+
+    // ==================== PROGRESS CHART ====================
+    function renderProgressChart() {
+      const canvas = document.getElementById("progressChart");
+      if (!canvas) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth || 320;
+      const h = 190;
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+      const ctx = canvas.getContext("2d");
+      ctx.scale(dpr, dpr);
+
+      const isDark = STATE.settings.theme === "dark";
+      ctx.fillStyle = isDark ? "#131c31" : "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+
+      const a = computeAnalytics();
+      const keys = ["shahriga1", "nisfi", "shahriga2", "final"];
+      const padL = 34, padR = 16, padT = 22, padB = 34;
+      const chartW = w - padL - padR;
+      const chartH = h - padT - padB;
+
+      ctx.strokeStyle = isDark ? "#263451" : "#e2e8f0";
+      ctx.fillStyle = isDark ? "#94a3b8" : "#475569";
+      ctx.font = "11px sans-serif";
+      [0, 50, 100].forEach(p => {
+        const y = padT + chartH - (p / 100) * chartH;
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+        ctx.fillText(p + "%", 4, y + 4);
+      });
+
+      const barW = Math.min(46, chartW / 6);
+      const step = chartW / keys.length;
+      keys.forEach((k, i) => {
+        const ex = EXAMS[k];
+        const score = a.examTotals[k] || 0;
+        const pct = (score / ex.totalMax) * 100;
+        const bh = (pct / 100) * chartH;
+        const cx = padL + step * i + step / 2;
+        const x = cx - barW / 2;
+        const y = padT + chartH - bh;
+
+        ctx.fillStyle = score < ex.pass ? "#ef4444" : (score <= ex.yellowMax ? "#f59e0b" : "#10b981");
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(x, y, barW, Math.max(4, bh), 6) : ctx.fillRect(x, y, barW, Math.max(4, bh));
+        ctx.fill();
+
+        ctx.fillStyle = isDark ? "#f1f5f9" : "#0f172a";
+        ctx.font = "bold 11px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`${Math.round(pct)}%`, cx, Math.max(14, y - 6));
+
+        ctx.fillStyle = isDark ? "#94a3b8" : "#475569";
+        ctx.font = "11px sans-serif";
+        ctx.fillText(ex.short, cx, h - 12);
+      });
+    }
+
+    // ==================== REPORT CARD (CANVAS) ====================
+    function renderReportCard() {
+      const c = document.getElementById("reportCanvas");
+      if (!c) return;
+      const ctx = c.getContext("2d");
+      const a = computeAnalytics();
+      const st = getOverallStatus(a.overallTotal);
+
+      const grad = ctx.createLinearGradient(0, 0, 760, 980);
+      grad.addColorStop(0, "#0f172a");
+      grad.addColorStop(1, "#1e293b");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 760, 980);
+
+      ctx.fillStyle = "#3b82f6";
+      ctx.fillRect(0, 0, 760, 12);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 32px sans-serif";
+      ctx.fillText("MAHAD AI E-NOTE & GRADE", 40, 68);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "20px sans-serif";
+      ctx.fillText(`Ardayga: ${STATE.user.first_name || "Arday"}  •  Warqadda Natiijada (12 Maado)`, 40, 102);
+
+      ctx.fillStyle = "rgba(255,255,255,0.06)";
+      ctx.fillRect(40, 128, 680, 125);
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(40, 128, 680, 125);
+
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 46px sans-serif";
+      ctx.fillText(`${a.overallTotal} / 1200`, 66, 192);
+      ctx.fillStyle = st.color;
+      ctx.font = "bold 22px sans-serif";
+      ctx.fillText(`${st.emoji}  ${st.label}`, 66, 232);
+
+      let y = 296;
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(40, y - 28, 680, 38);
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 18px sans-serif";
+      ctx.fillText("Maadada", 56, y - 3);
+      ctx.fillText("Sh1", 330, y - 3);
+      ctx.fillText("Nisfi", 410, y - 3);
+      ctx.fillText("Sh2", 495, y - 3);
+      ctx.fillText("Final", 570, y - 3);
+      ctx.fillText("Total", 650, y - 3);
+
+      y += 28;
+      SUBJECTS.forEach((s, i) => {
+        if (i % 2 === 0) {
+          ctx.fillStyle = "rgba(255,255,255,0.03)";
+          ctx.fillRect(40, y - 24, 680, 40);
+        }
+        const g1 = STATE.grades.shahriga1?.[s] ?? "-";
+        const g2 = STATE.grades.nisfi?.[s] ?? "-";
+        const g3 = STATE.grades.shahriga2?.[s] ?? "-";
+        const g4 = STATE.grades.final?.[s] ?? "-";
+        const tot = a.subjectTotals[s] || 0;
+
+        ctx.fillStyle = "#f1f5f9";
+        ctx.font = "bold 18px sans-serif";
+        ctx.fillText(`${i + 1}. ${s}`, 56, y);
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "18px sans-serif";
+        ctx.fillText(String(g1), 336, y);
+        ctx.fillText(String(g2), 418, y);
+        ctx.fillText(String(g3), 500, y);
+        ctx.fillText(String(g4), 578, y);
+
+        ctx.fillStyle = tot < 50 ? "#ef4444" : (tot <= 66.7 ? "#f59e0b" : "#10b981");
+        ctx.font = "bold 19px sans-serif";
+        ctx.fillText(`${tot}`, 656, y);
+        y += 42;
+      });
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "17px sans-serif";
+      const pct = ((a.overallTotal / 1200) * 100).toFixed(1);
+      ctx.fillText(`Celcelis: ${pct}%   •   Maadooyinka <50%: ${a.weakList.length}   •   @MahadAiEnote_bot`, 40, 938);
+    }
+
+    function downloadReportCard() {
+      renderReportCard();
+      const c = document.getElementById("reportCanvas");
+      const link = document.createElement("a");
+      link.download = "Mahad_Report_Card.png";
+      link.href = c.toDataURL("image/png");
+      link.click();
+    }
+
+    async function sendReportToTelegram() {
+      renderReportCard();
+      const c = document.getElementById("reportCanvas");
+      const b64 = c.toDataURL("image/png").split(",")[1];
+      const a = computeAnalytics();
+      showToast("📤 Warqadda natiijada ayaa chat-ka loo dirayaa...");
+      try {
+        await api("/api/send_report_card", {
+          method: "POST",
+          body: JSON.stringify({
+            image_base64: b64,
+            caption: `🪪 Warqadda Natiijada: ${a.overallTotal} / 1200 (${((a.overallTotal / 1200) * 100).toFixed(1)}%)`
+          })
+        });
+        showToast("✅ Chat-kaaga Telegram ayaa laguugu soo diray!");
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    // ==================== E-NOTES VAULT ====================
+    function renderNoteChips() {
+      const subs = ["Dhammaan", ...SUBJECTS, "Guud"];
+      document.getElementById("noteSubjectChips").innerHTML = subs.map(s => `
+        <button class="chip ${STATE.noteFilterSub === s ? "active" : ""}" onclick="setNoteSub('${esc(s)}')">${esc(s)}</button>
+      `).join("");
+
+      const tags = ["", "#Imtixaan", "#Qaacido", "#Adag"];
+      document.getElementById("noteTagChips").innerHTML = tags.map(t => `
+        <button class="chip ${STATE.noteFilterTag === t ? "active" : ""}" onclick="setNoteTag('${esc(t)}')">${t || "🏷️ Dhammaan Tags"}</button>
+      `).join("");
+    }
+    function setNoteSub(s) { STATE.noteFilterSub = s; renderNoteChips(); renderNotes(); }
+    function setNoteTag(t) { STATE.noteFilterTag = t; renderNoteChips(); renderNotes(); }
+
+    function renderNotes() {
+      const q = (document.getElementById("noteSearch").value || "").toLowerCase().trim();
+      const filtered = STATE.notes.filter(n => {
+        if (STATE.noteFilterSub !== "Dhammaan" && n.subject !== STATE.noteFilterSub) return false;
+        if (STATE.noteFilterTag && !(n.tags || "").toLowerCase().includes(STATE.noteFilterTag.toLowerCase())) return false;
+        if (q && !(`${n.title} ${n.content} ${n.tags} ${n.subject}`.toLowerCase().includes(q))) return false;
+        return true;
+      });
+
+      const box = document.getElementById("notesList");
+      if (!filtered.length) {
+        box.innerHTML = `<div class="empty">📓 Weli qoraal kuma jiro halkan.<br>Taabo <b>➕ Qoraal Cusub</b> ama chat-ka bot-ka ka taabo <b>💾 Kaydi Jawaabta</b>.</div>`;
+        return;
+      }
+
+      box.innerHTML = filtered.map(n => {
+        const tagPills = (n.tags || "").split(/\s+/).filter(Boolean).map(t => `<span class="tag-pill">${esc(t)}</span>`).join("");
+        return `
+          <div class="note-item">
+            <div class="row-between">
+              <span class="badge badge-green">${esc(n.subject)}</span>
+              <span class="muted">${(n.created_at || "").slice(0, 10)}</span>
+            </div>
+            <div class="note-title mt-8">${esc(n.title)}</div>
+            <div class="note-preview">${esc(n.content)}</div>
+            <div class="note-meta">${tagPills}</div>
+            <div class="row">
+              <button class="btn btn-soft btn-sm" onclick="openNoteModal(${n.id})">👁️ Fur / Wax ka beddel</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteNote(${n.id})">🗑️ Tirtir</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function openNoteModal(noteId = null) {
+      const sel = document.getElementById("noteSubjectInput");
+      sel.innerHTML = [...SUBJECTS, "Guud"].map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+      if (noteId) {
+        const n = STATE.notes.find(x => x.id === noteId);
+        if (!n) return;
+        document.getElementById("noteModalTitle").textContent = "✏️ Wax ka beddel Qoraalka";
+        document.getElementById("editNoteId").value = n.id;
+        sel.value = n.subject || "Guud";
+        document.getElementById("noteTitleInput").value = n.title || "";
+        document.getElementById("noteTagsInput").value = n.tags || "";
+        document.getElementById("noteContentInput").value = n.content || "";
+      } else {
+        document.getElementById("noteModalTitle").textContent = "➕ Qoraal Cusub";
+        document.getElementById("editNoteId").value = "";
+        sel.value = STATE.noteFilterSub !== "Dhammaan" ? STATE.noteFilterSub : "Tarbiyo";
+        document.getElementById("noteTitleInput").value = "";
+        document.getElementById("noteTagsInput").value = "";
+        document.getElementById("noteContentInput").value = "";
+      }
+      document.getElementById("noteModal").classList.add("open");
+    }
+
+    function appendTag(tag) {
+      const inp = document.getElementById("noteTagsInput");
+      if (!inp.value.includes(tag)) inp.value = (inp.value.trim() + " " + tag).trim();
+    }
+
+    async function saveNote() {
+      const id = document.getElementById("editNoteId").value;
+      const payload = {
+        subject: document.getElementById("noteSubjectInput").value,
+        title: document.getElementById("noteTitleInput").value.trim(),
+        tags: document.getElementById("noteTagsInput").value.trim(),
+        content: document.getElementById("noteContentInput").value.trim()
+      };
+      if (!payload.title || !payload.content) {
+        showToast("⚠️ Fadlan geli cinwaanka iyo qoraalka.");
+        return;
+      }
+      try {
+        if (id) {
+          const updated = await api(`/api/notes/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+          const idx = STATE.notes.findIndex(x => x.id === Number(id));
+          if (idx >= 0) STATE.notes[idx] = updated.note;
+        } else {
+          const created = await api("/api/notes", { method: "POST", body: JSON.stringify(payload) });
+          STATE.notes.unshift(created.note);
+        }
+        closeModal("noteModal");
+        renderNotes();
+        showToast("✅ Qoraalka waa la kaydiyay!");
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    async function deleteNote(id) {
+      if (!confirm("Ma hubtaa inaad tirtirto qoraalkan?")) return;
+      try {
+        await api(`/api/notes/${id}`, { method: "DELETE" });
+        STATE.notes = STATE.notes.filter(x => x.id !== id);
+        renderNotes();
+        showToast("🗑️ Qoraalka waa la tirtiray.");
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    // ==================== PDF LIBRARY ====================
+    function renderLibraryChips() {
+      const classes = ["Dhammaan", "Form 1", "Form 2", "Form 3", "Form 4"];
+      document.getElementById("pdfClassChips").innerHTML = classes.map(c => `
+        <button class="chip ${STATE.pdfFilterClass === c ? "active" : ""}" onclick="setPdfClass('${c}')">${c}</button>
+      `).join("");
+
+      const subs = ["Dhammaan", ...SUBJECTS];
+      document.getElementById("pdfSubjectChips").innerHTML = subs.map(s => `
+        <button class="chip ${STATE.pdfFilterSub === s ? "active" : ""}" onclick="setPdfSub('${esc(s)}')">${esc(s)}</button>
+      `).join("");
+
+      document.getElementById("catBookBtn").className = `btn ${STATE.pdfFilterCat === "book" ? "btn-primary" : "btn-soft"} btn-full btn-sm`;
+      document.getElementById("catExamBtn").className = `btn ${STATE.pdfFilterCat === "past_exam" ? "btn-primary" : "btn-soft"} btn-full btn-sm`;
+    }
+    function setPdfClass(c) { STATE.pdfFilterClass = c; renderLibraryChips(); renderLibrary(); }
+    function setPdfCategory(c) { STATE.pdfFilterCat = c; renderLibraryChips(); renderLibrary(); }
+    function setPdfSub(s) { STATE.pdfFilterSub = s; renderLibraryChips(); renderLibrary(); }
+
+    function renderLibrary() {
+      const items = STATE.pdfs.filter(p => {
+        if (STATE.pdfFilterClass !== "Dhammaan" && p.class_name !== STATE.pdfFilterClass) return false;
+        if (p.category !== STATE.pdfFilterCat) return false;
+        if (STATE.pdfFilterSub !== "Dhammaan" && p.subject !== STATE.pdfFilterSub) return false;
+        return true;
+      });
+
+      const box = document.getElementById("pdfList");
+      if (!items.length) {
+        box.innerHTML = `<div class="empty">📚 Weli PDF kuma jiro qaybtan.<br>Maamuluhu wuxuu ku dari karaa <b>/addpdf</b>.</div>`;
+        return;
+      }
+
+      box.innerHTML = items.map(p => `
+        <div class="pdf-item">
+          <div class="row-between">
+            <span class="badge badge-green">${esc(p.class_name)} • ${esc(p.subject)}</span>
+            <span class="muted">${p.category === "book" ? "📖 Buug" : "📝 Imtixaan"}</span>
+          </div>
+          <div class="note-title mt-8">${esc(p.title)}</div>
+          <button class="btn btn-primary btn-sm mt-8" onclick="requestPdf(${p.id})">📥 Chat-ka Telegram iigu soo dir</button>
+        </div>
+      `).join("");
+    }
+
+    async function requestPdf(pdfId) {
+      showToast("📥 PDF-ka ayaa chat-kaaga loo dirayaa...");
+      try {
+        await api("/api/send_pdf", { method: "POST", body: JSON.stringify({ pdf_id: pdfId }) });
+        showToast("✅ PDF-kii waa laguugu soo diray chat-ka!");
+      } catch (e) { showToast("❌ " + e.message); }
+    }
+
+    function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+
+    // ==================== BOOTSTRAP ====================
+    async function boot() {
+      applyTheme(STATE.settings.theme);
+      renderNoteChips();
+      renderLibraryChips();
+      updateTimerDisplay();
+
+      try {
+        const data = await api("/api/bootstrap");
+        STATE.user = data.user || STATE.user;
+        STATE.settings = { ...STATE.settings, ...(data.settings || {}) };
+        STATE.notes = data.notes || [];
+        STATE.pdfs = data.pdfs || [];
+        STATE.grades = { shahriga1: {}, nisfi: {}, shahriga2: {}, final: {} };
+        (data.grades || []).forEach(g => {
+          if (STATE.grades[g.exam_type]) STATE.grades[g.exam_type][g.subject] = g.score;
+        });
+
+        document.getElementById("userGreeting").textContent = `${STATE.user.first_name || "Arday"} • 12-ka Maado`;
+        applyTheme(STATE.settings.theme);
+        renderDashboard();
+        renderExamUI();
+        renderNotes();
+        renderLibrary();
+      } catch (e) {
+        showToast("⚠️ " + e.message);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
