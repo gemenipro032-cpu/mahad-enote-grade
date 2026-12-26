@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, quote, urlparse
 
@@ -48,16 +49,26 @@ WEBAPP_URL = (
 ).rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-INDEX_HTML_PATH = os.path.join(BASE_DIR, "index.html")
+# Free Tier Guard limits (stays safely in Gemini Free Tier)
+AI_DAILY_USER_LIMIT = int(os.environ.get("AI_DAILY_USER_LIMIT", "25"))
+AI_DAILY_GLOBAL_LIMIT = int(os.environ.get("AI_DAILY_GLOBAL_LIMIT", "750"))
 
-SUBJECTS = [
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/logo.png": ("logo.png", "image/png"),
+    "/logo.jpg": ("logo.jpg", "image/jpeg"),
+}
+
+DEFAULT_SUBJECTS = [
     "Tarbiyo", "Somali", "Arabic", "English",
     "Mathematics", "Physics", "Chemistry", "Biology",
     "History", "Geography", "Business", "Technology",
 ]
-
-CLASSES = ["Form 1", "Form 2", "Form 3", "Form 4"]
+DEFAULT_CLASSES = ["Form 1", "Form 2", "Form 3", "Form 4"]
 
 EXAMS = {
     "shahriga1": {"label": "Shahriga 1aad (20%)", "per_sub": 20, "total_max": 240, "pass": 120, "yellow_max": 160},
@@ -72,12 +83,31 @@ MODES = {
     "somali":   "🇸🇴 Sharaxaad Soomaali",
 }
 
-# Runtime memory states
+LANGUAGES = {
+    "so": "🇸🇴 Af-Soomaali",
+    "en": "🇬🇧 English",
+    "ar": "🇸🇦 العربية",
+}
+
+DAILY_CHALLENGE_DEFS = [
+    {"key": "ask_ai", "title": "Weydii AI 1 su'aal ama xalli sawir", "target": 1, "xp": 20},
+    {"key": "study_25", "title": "Wax akhri ugu yaraan 25 daqiiqo", "target": 25, "xp": 30},
+    {"key": "review_cards", "title": "Muraajacee 5 Flashcards", "target": 5, "xp": 25},
+    {"key": "complete_quiz", "title": "Dhammaystir 1 Imtixaan AI ah", "target": 1, "xp": 35},
+]
+
+# Runtime states
 ACTIVE_USERS = set()
-USER_HISTORY = {}        # user_id -> list of {"role": "user"|"model", "text": "..."}
-SAVE_CACHE = {}          # token -> {"user_id", "subject", "title", "content"}
-USER_FLOW = {}           # user_id -> {"type": "addpdf"|"submit", ...}
+USER_HISTORY = {}
+SAVE_CACHE = {}
+USER_FLOW = {}
 GEMINI_MODELS_CACHE = {"models": [], "ts": 0.0}
+AI_COOLDOWN_UNTIL = 0.0
+CONFIG_CACHE = {"subjects": list(DEFAULT_SUBJECTS), "classes": list(DEFAULT_CLASSES), "ai_enabled": True, "ts": 0.0}
+
+
+def today_str():
+    return date.today().isoformat()
 
 
 # ==================== SUPABASE CLIENT ====================
@@ -114,29 +144,110 @@ def sb_request(method, table, query="", payload=None, prefer=None):
     return resp.json()
 
 
-def get_or_create_settings(user_id):
-    rows = sb_request("GET", "user_settings", f"user_id=eq.{user_id}&select=*")
-    if rows:
-        return rows[0]
-    created = sb_request(
+def sb_safe_get(table, query="", default=None):
+    try:
+        return sb_request("GET", table, query)
+    except Exception as e:
+        logger.warning("Safe GET failed for %s: %s", table, e)
+        return [] if default is None else default
+
+
+def get_app_config(force=False):
+    now = time.time()
+    if not force and (now - CONFIG_CACHE["ts"]) < 180:
+        return CONFIG_CACHE
+    rows = sb_safe_get("app_config", "select=*")
+    cfg = {
+        "subjects": list(DEFAULT_SUBJECTS),
+        "classes": list(DEFAULT_CLASSES),
+        "ai_enabled": True,
+        "ts": now,
+    }
+    for r in rows:
+        k = r.get("key")
+        v = r.get("value")
+        if k == "subjects" and isinstance(v, list) and v:
+            cfg["subjects"] = [str(x).strip() for x in v if str(x).strip()]
+        elif k == "classes" and isinstance(v, list) and v:
+            cfg["classes"] = [str(x).strip() for x in v if str(x).strip()]
+        elif k == "ai_enabled":
+            cfg["ai_enabled"] = bool(v)
+    CONFIG_CACHE.update(cfg)
+    return CONFIG_CACHE
+
+
+def set_app_config(key, value):
+    sb_request(
         "POST",
-        "user_settings",
-        "on_conflict=user_id",
-        payload={"user_id": user_id},
+        "app_config",
+        "on_conflict=key",
+        payload={"key": key, "value": value, "updated_at": datetime.now(timezone.utc).isoformat()},
         prefer="resolution=merge-duplicates,return=representation",
     )
-    return created[0] if created else {
-        "user_id": user_id,
-        "mode": "balanced",
-        "theme": "dark",
-        "goal_score": 600,
-        "exam_name": "Imtixaanka Xiga",
-        "exam_date": None,
-    }
+    get_app_config(force=True)
+
+
+def get_subjects():
+    return get_app_config()["subjects"]
+
+
+def get_classes():
+    return get_app_config()["classes"]
+
+
+def get_or_create_settings(user_id, first_name=None):
+    rows = sb_request("GET", "user_settings", f"user_id=eq.{user_id}&select=*")
+    if rows:
+        row = rows[0]
+        if first_name and not row.get("full_name"):
+            try:
+                row = update_user_settings(user_id, {"full_name": first_name})
+            except Exception:
+                pass
+        return row
+    payload = {"user_id": user_id}
+    if first_name:
+        payload["full_name"] = first_name
+    try:
+        created = sb_request(
+            "POST",
+            "user_settings",
+            "on_conflict=user_id",
+            payload=payload,
+            prefer="resolution=merge-duplicates,return=representation",
+        )
+        return created[0] if created else payload
+    except Exception:
+        created = sb_request(
+            "POST",
+            "user_settings",
+            "on_conflict=user_id",
+            payload={"user_id": user_id},
+            prefer="resolution=merge-duplicates,return=representation",
+        )
+        return created[0] if created else {
+            "user_id": user_id,
+            "mode": "balanced",
+            "theme": "dark",
+            "language": "so",
+            "goal_score": 600,
+            "exam_name": "Imtixaanka Xiga",
+            "exam_date": None,
+            "xp": 0,
+            "level": 1,
+            "streak_days": 0,
+            "notify_enabled": True,
+            "study_minutes_total": 0,
+        }
 
 
 def update_user_settings(user_id, fields):
-    allowed = {"mode", "theme", "goal_score", "exam_name", "exam_date"}
+    allowed = {
+        "mode", "theme", "goal_score", "exam_name", "exam_date",
+        "full_name", "grade_level", "language", "xp", "level",
+        "streak_days", "last_study_date", "notify_enabled",
+        "study_minutes_total", "last_daily_reminder", "last_weekly_report",
+    }
     payload = {"user_id": user_id}
     for k, v in fields.items():
         if k in allowed:
@@ -151,7 +262,166 @@ def update_user_settings(user_id, fields):
     return rows[0] if rows else payload
 
 
-# ==================== GEMINI AI (AUTO-MODEL DISCOVERY) ====================
+# ==================== GAMIFICATION (XP, STREAK, CHALLENGES) ====================
+def award_xp_and_streak(user_id, xp_gain=0, minutes_gain=0, touch_streak=True):
+    try:
+        s = get_or_create_settings(user_id)
+        cur_xp = int(s.get("xp") or 0) + int(xp_gain)
+        new_level = max(1, 1 + (cur_xp // 100))
+        cur_mins = int(s.get("study_minutes_total") or 0) + int(minutes_gain)
+        streak = int(s.get("streak_days") or 0)
+        last_d = s.get("last_study_date")
+        today = date.today()
+        update_fields = {
+            "xp": cur_xp,
+            "level": new_level,
+            "study_minutes_total": cur_mins,
+        }
+        if touch_streak:
+            if not last_d:
+                streak = 1
+            else:
+                try:
+                    ld = date.fromisoformat(str(last_d)[:10])
+                    diff = (today - ld).days
+                    if diff == 1:
+                        streak += 1
+                    elif diff > 1:
+                        streak = 1
+                except Exception:
+                    streak = max(1, streak)
+            update_fields["streak_days"] = streak
+            update_fields["last_study_date"] = today.isoformat()
+        return update_user_settings(user_id, update_fields)
+    except Exception as e:
+        logger.warning("award_xp_and_streak error: %s", e)
+        return None
+
+
+def update_daily_challenge(user_id, challenge_key, delta=1):
+    try:
+        cdef = next((c for c in DAILY_CHALLENGE_DEFS if c["key"] == challenge_key), None)
+        if not cdef:
+            return
+        t = today_str()
+        rows = sb_safe_get(
+            "daily_challenges",
+            f"user_id=eq.{user_id}&challenge_date=eq.{t}&challenge_key=eq.{challenge_key}&limit=1",
+        )
+        if rows:
+            row = rows[0]
+            new_prog = min(cdef["target"], int(row.get("progress") or 0) + int(delta))
+            sb_request(
+                "PATCH",
+                "daily_challenges",
+                f"id=eq.{row['id']}",
+                payload={"progress": new_prog},
+            )
+        else:
+            new_prog = min(cdef["target"], int(delta))
+            sb_request(
+                "POST",
+                "daily_challenges",
+                "on_conflict=user_id,challenge_date,challenge_key",
+                payload={
+                    "user_id": user_id,
+                    "challenge_date": t,
+                    "challenge_key": challenge_key,
+                    "progress": new_prog,
+                    "target": cdef["target"],
+                    "claimed": False,
+                },
+                prefer="resolution=merge-duplicates,return=minimal",
+            )
+    except Exception as e:
+        logger.warning("update_daily_challenge error: %s", e)
+
+
+def get_daily_challenges_for_user(user_id):
+    t = today_str()
+    rows = sb_safe_get("daily_challenges", f"user_id=eq.{user_id}&challenge_date=eq.{t}")
+    by_key = {r["challenge_key"]: r for r in rows}
+    result = []
+    for c in DAILY_CHALLENGE_DEFS:
+        r = by_key.get(c["key"], {})
+        result.append({
+            "key": c["key"],
+            "title": c["title"],
+            "target": c["target"],
+            "xp": c["xp"],
+            "progress": int(r.get("progress") or 0),
+            "claimed": bool(r.get("claimed") or False),
+        })
+    return result
+
+
+# ==================== AI FREE-TIER QUOTA GUARD ====================
+class AIQuotaExceededError(RuntimeError):
+    pass
+
+
+def get_ai_usage_summary(user_id=None):
+    t = today_str()
+    today_rows = sb_safe_get("ai_usage_log", f"usage_date=eq.{t}")
+    global_today = sum(int(r.get("requests_count") or 0) for r in today_rows)
+    user_today = 0
+    if user_id is not None:
+        for r in today_rows:
+            if int(r.get("user_id") or 0) == int(user_id):
+                user_today = int(r.get("requests_count") or 0)
+                break
+    cfg = get_app_config()
+    paused = (not cfg.get("ai_enabled", True)) or (time.time() < AI_COOLDOWN_UNTIL) or (global_today >= AI_DAILY_GLOBAL_LIMIT)
+    return {
+        "user_today": user_today,
+        "user_limit": AI_DAILY_USER_LIMIT,
+        "global_today": global_today,
+        "global_limit": AI_DAILY_GLOBAL_LIMIT,
+        "ai_enabled": bool(cfg.get("ai_enabled", True)),
+        "paused": paused,
+        "cooldown_seconds": max(0, int(AI_COOLDOWN_UNTIL - time.time())),
+    }
+
+
+def check_and_consume_ai_quota(user_id):
+    global AI_COOLDOWN_UNTIL
+    cfg = get_app_config()
+    if not cfg.get("ai_enabled", True):
+        raise AIQuotaExceededError(
+            "⛔ Adeegga AI-ga hadda wuu hakisan yahay (Admin). Shaqooyinka kale (Dhibco, Notes, Flashcards, Timer, PDF Library) way sii shaqaynayaan!"
+        )
+    if time.time() < AI_COOLDOWN_UNTIL:
+        mins = max(1, int((AI_COOLDOWN_UNTIL - time.time()) // 60) + 1)
+        raise AIQuotaExceededError(
+            f"⏳ Xadka bilaashka ah ee Gemini API Free Tier wuu buuxsamay. AI-gu wuxuu hakad galay {mins} daqiiqo si uusan lacag u jarin. Shaqooyinka kale ee bot-ku way sii shaqaynayaan!"
+        )
+    summary = get_ai_usage_summary(user_id)
+    if summary["global_today"] >= AI_DAILY_GLOBAL_LIMIT:
+        raise AIQuotaExceededError(
+            "⛔ Xadka maalinlaha ah ee bilaashka ah (Gemini Free Tier) maanta wuu dhammaaday. Berri ayuu dib u furmayaa — Notes, Dhibco, Flashcards, iyo PDF Library way sii shaqaynayaan!"
+        )
+    if summary["user_today"] >= AI_DAILY_USER_LIMIT and int(user_id) != ADMIN_ID:
+        raise AIQuotaExceededError(
+            f"⛔ Waxaad maanta dhammaysay xadkaaga bilaashka ah ({AI_DAILY_USER_LIMIT} codsi/maalin). Berri ayuu dib u bilaabmayaa; shaqooyinka kale si caadi ah u isticmaal!"
+        )
+    try:
+        t = today_str()
+        sb_request(
+            "POST",
+            "ai_usage_log",
+            "on_conflict=user_id,usage_date",
+            payload={
+                "user_id": int(user_id),
+                "usage_date": t,
+                "requests_count": summary["user_today"] + 1,
+            },
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+    except Exception as e:
+        logger.warning("Failed updating ai_usage_log: %s", e)
+
+
+# ==================== GEMINI AI (FREE TIER ONLY) ====================
 def discover_gemini_models():
     now = time.time()
     if GEMINI_MODELS_CACHE["models"] and (now - GEMINI_MODELS_CACHE["ts"]) < 3600:
@@ -159,8 +429,8 @@ def discover_gemini_models():
 
     fallback = [
         "models/gemini-2.5-flash",
-        "models/gemini-2.0-flash",
         "models/gemini-2.5-flash-lite",
+        "models/gemini-2.0-flash",
         "models/gemini-flash-latest",
     ]
     try:
@@ -173,32 +443,27 @@ def discover_gemini_models():
             return fallback
         data = resp.json()
         valid = []
-        skip_words = ("embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics", "computer-use")
+        skip_words = ("embedding", "aqa", "imagen", "veo", "tts", "robotics", "computer-use", "pro")
         for m in data.get("models", []):
             name = m.get("name", "")
             methods = m.get("supportedGenerationMethods", [])
             low = name.lower()
-            if "generateContent" in methods and "gemini" in low and not any(w in low for w in skip_words):
+            if "generateContent" in methods and "gemini" in low and "flash" in low and not any(w in low for w in skip_words):
                 valid.append(name)
 
         priority = [
             "models/gemini-2.5-flash",
-            "models/gemini-2.0-flash",
             "models/gemini-2.5-flash-lite",
+            "models/gemini-2.0-flash",
             "models/gemini-2.0-flash-lite",
             "models/gemini-flash-latest",
-            "models/gemini-1.5-flash",
         ]
         ordered = [m for m in priority if m in valid]
         for m in valid:
-            if m not in ordered and "flash" in m.lower():
-                ordered.append(m)
-        for m in valid:
             if m not in ordered:
                 ordered.append(m)
-
         if ordered:
-            GEMINI_MODELS_CACHE["models"] = ordered[:6]
+            GEMINI_MODELS_CACHE["models"] = ordered[:5]
             GEMINI_MODELS_CACHE["ts"] = now
             return GEMINI_MODELS_CACHE["models"]
     except Exception as e:
@@ -206,62 +471,82 @@ def discover_gemini_models():
     return fallback
 
 
-def build_system_prompt(mode):
-    subjects_str = ", ".join(SUBJECTS)
+def get_library_context_hint(prompt_text, preferred_subject=None):
+    try:
+        subjects = get_subjects()
+        matched = preferred_subject if preferred_subject in subjects else None
+        if not matched and prompt_text:
+            low = prompt_text.lower()
+            matched = next((s for s in subjects if s.lower() in low), None)
+        query = f"subject=eq.{quote(matched)}&limit=8" if matched else "order=created_at.desc&limit=10"
+        books = sb_safe_get("pdf_library", query)
+        if not books:
+            return ""
+        items = "; ".join(f"{b['class_name']} {b['subject']}: {b['title']}" for b in books[:6])
+        return f"\nAVAILABLE SCHOOL LIBRARY BOOKS (reference these if relevant to the student's question): {items}\n"
+    except Exception:
+        return ""
+
+
+def build_system_prompt(mode, language="so", is_homework_photo=False, library_hint=""):
+    subjects_str = ", ".join(get_subjects())
+    lang_map = {
+        "so": "Somali (Af-Soomaali)",
+        "en": "English",
+        "ar": "Arabic (العربية)",
+    }
+    lang_name = lang_map.get(language, "Somali (Af-Soomaali)")
+
     base = (
-        f"You are Mahad AI E-Note & Grade, an expert high-school tutor covering 12 subjects: {subjects_str}.\n"
+        f"You are Mahad AI E-Note & Grade, an expert high-school tutor covering: {subjects_str}.\n"
+        f"PREFERRED LANGUAGE: {lang_name}.\n"
+        f"{library_hint}"
         "RULES:\n"
-        "1. First line MUST always be: Subject: <one of the 12 subjects or Guud>\n"
-        "2. If an image is provided and is too blurry, dark, or unreadable, politely ask in Somali for a clearer photo and stop.\n"
-        "3. Read ALL visible questions accurately and strictly follow the exact numbering from the book/page.\n"
-        "4. For Mathematics, Physics, and Chemistry calculations, show clear step-by-step work: Given -> Formula -> Steps -> Final Answer.\n"
-        "5. Use clean plain Unicode math symbols (×, ÷, ², ³, √, π, →, ≤, ≥, °) instead of LaTeX ($ or \\frac). Do NOT use markdown asterisks (**).\n"
+        "1. First line MUST always be: Subject: <one of the subjects or Guud>\n"
+        "2. If an image is blurry/unreadable, politely ask in the preferred language for a clearer photo and stop.\n"
+        "3. Read ALL visible questions accurately and follow the exact numbering.\n"
+        "4. Show clear step-by-step explanations. For Math/Physics/Chemistry: Given -> Formula -> Steps -> Final Answer.\n"
+        "5. Use clean Unicode math symbols (×, ÷, ², ³, √, π, →, ≤, ≥, °) instead of LaTeX ($ or \\frac). Avoid raw markdown asterisks (**).\n"
     )
+    if is_homework_photo:
+        base += (
+            "6. HOMEWORK PHOTO SOLVER: Identify the subject and exact question(s), explain step-by-step how to solve, give the final answer, "
+            "AND at the end include a section '📝 Su'aalo Tababar ah (Practice Questions):' with 2 similar practice questions (with short answers at the bottom).\n"
+        )
     if mode == "notebook":
         base += (
-            "6. MODE = NOTEBOOK (Buug Ku-qor): Give clean, concise, copy-ready answers with zero filler.\n"
-            "   For Mathematics, Physics, and Chemistry, write ONLY English text and formulas (NO Somali translations).\n"
-            "   For Somali, Arabic, or Tarbiyo, answer in the subject's own language.\n"
+            "7. MODE = NOTEBOOK (Buug Ku-qor): Give clean, concise, copy-ready answers with zero filler. "
+            "For Math/Physics/Chemistry keep formulas and steps crisp in English.\n"
         )
     elif mode == "somali":
         base += (
-            "6. MODE = SOMALI (Sharaxaad Soomaali): Explain everything clearly and simply in Somali, keeping standard scientific/math formulas intact.\n"
+            "7. MODE = SOMALI (Sharaxaad Soomaali): Explain everything clearly and simply in Somali while keeping standard scientific/math formulas intact.\n"
         )
     else:
         base += (
-            "6. MODE = BALANCED (Faham + Jawaab): Give the exact clear answer in the question's language, followed by a brief, easy-to-understand explanation in Somali.\n"
+            f"7. MODE = BALANCED: Give the exact answer clearly and explain step-by-step in {lang_name}.\n"
         )
     return base
 
 
-def call_gemini(user_id, prompt_text, image_bytes=None, mime_type="image/jpeg", mode="balanced"):
+def call_gemini_raw(contents, system_text, json_mode=False, max_tokens=2400):
+    global AI_COOLDOWN_UNTIL
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY lama dejin.")
 
     models = discover_gemini_models()
-    history = USER_HISTORY.get(user_id, [])[-6:]
-    contents = []
-    for item in history:
-        contents.append({"role": item["role"], "parts": [{"text": item["text"]}]})
-
-    user_parts = []
-    if image_bytes:
-        user_parts.append({
-            "inline_data": {
-                "mime_type": mime_type,
-                "data": base64.b64encode(image_bytes).decode("ascii"),
-            }
-        })
-    user_parts.append({"text": prompt_text or "Fadlan akhri sawirkan oo ka jawaab dhammaan su'aalaha ku qoran."})
-    contents.append({"role": "user", "parts": user_parts})
+    gen_cfg = {"temperature": 0.35, "maxOutputTokens": max_tokens}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
 
     body = {
-        "system_instruction": {"parts": [{"text": build_system_prompt(mode)}]},
+        "system_instruction": {"parts": [{"text": system_text}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
+        "generationConfig": gen_cfg,
     }
 
     last_err = "Unknown Gemini error"
+    saw_429 = False
     for model_name in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent"
         try:
@@ -269,7 +554,7 @@ def call_gemini(user_id, prompt_text, image_bytes=None, mime_type="image/jpeg", 
                 url,
                 headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
                 json=body,
-                timeout=45,
+                timeout=55,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -280,15 +565,13 @@ def call_gemini(user_id, prompt_text, image_bytes=None, mime_type="image/jpeg", 
                 parts = cands[0].get("content", {}).get("parts", [])
                 text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
                 if text:
-                    hist = USER_HISTORY.setdefault(user_id, [])
-                    hist.append({"role": "user", "text": (prompt_text or "[Sawir cashar]")[:500]})
-                    hist.append({"role": "model", "text": text[:1200]})
-                    if len(hist) > 10:
-                        USER_HISTORY[user_id] = hist[-10:]
                     return text
-            elif resp.status_code in (404, 429, 503):
+            elif resp.status_code == 429:
+                saw_429 = True
+                last_err = f"{model_name} -> HTTP 429 (Free Tier Limit)"
+                continue
+            elif resp.status_code in (404, 503):
                 last_err = f"{model_name} -> HTTP {resp.status_code}"
-                logger.warning("Gemini fallback triggered: %s", last_err)
                 continue
             else:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
@@ -296,18 +579,144 @@ def call_gemini(user_id, prompt_text, image_bytes=None, mime_type="image/jpeg", 
             last_err = str(e)
             continue
 
+    if saw_429:
+        AI_COOLDOWN_UNTIL = time.time() + 600
+        raise AIQuotaExceededError(
+            "⏳ Xadka bilaashka ah ee Gemini API Free Tier hadda wuu buuxsamay (429). AI-ga si ku-meel-gaar ah ayaa loo hakiyay; shaqooyinka kale si caadi ah ayay u shaqaynayaan!"
+        )
     raise RuntimeError(f"AI hadda wuu mashquulsan yahay ({last_err}). Fadlan daqiiqad kadib mar kale isku day.")
 
 
+def call_gemini(
+    user_id,
+    prompt_text,
+    media_bytes=None,
+    mime_type="image/jpeg",
+    mode="balanced",
+    language="so",
+    is_homework_photo=False,
+    preferred_subject=None,
+    use_history=True,
+):
+    check_and_consume_ai_quota(user_id)
+    lib_hint = get_library_context_hint(prompt_text, preferred_subject=preferred_subject)
+    sys_prompt = build_system_prompt(mode, language=language, is_homework_photo=is_homework_photo, library_hint=lib_hint)
+
+    contents = []
+    if use_history:
+        for item in USER_HISTORY.get(user_id, [])[-6:]:
+            contents.append({"role": item["role"], "parts": [{"text": item["text"]}]})
+
+    user_parts = []
+    if media_bytes:
+        user_parts.append({
+            "inline_data": {
+                "mime_type": mime_type,
+                "data": base64.b64encode(media_bytes).decode("ascii"),
+            }
+        })
+    default_msg = "Fadlan akhri oo sharax faylkan/sawirkan tallaabo tallaabo."
+    if mime_type.startswith("audio/"):
+        default_msg = "Fadlan dhegayso codkan ardayga, faham su'aasha, oo tallaabo tallaabo ugu jawaab."
+    elif mime_type == "application/pdf":
+        default_msg = (
+            "Ka soo saar buuggan/PDF-kan casharro kooban oo Af-Soomaali ah: "
+            "1) Dulmar kooban, 2) Qeexitaannada muhiimka ah (Definitions), "
+            "3) Qaacidooyinka (Formulas) haddii ay jiraan, iyo 4) Tusaalooyin cad-cad."
+        )
+    user_parts.append({"text": prompt_text or default_msg})
+    contents.append({"role": "user", "parts": user_parts})
+
+    text = call_gemini_raw(contents, sys_prompt, json_mode=False, max_tokens=2600)
+    if use_history:
+        hist = USER_HISTORY.setdefault(user_id, [])
+        hist.append({"role": "user", "text": (prompt_text or f"[{mime_type}]")[:500]})
+        hist.append({"role": "model", "text": text[:1200]})
+        if len(hist) > 10:
+            USER_HISTORY[user_id] = hist[-10:]
+
+    award_xp_and_streak(user_id, xp_gain=5, touch_streak=True)
+    update_daily_challenge(user_id, "ask_ai", 1)
+    return text
+
+
+def parse_json_from_ai(text):
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        m = re.search(r"(\{.*\}|\[.*\])", text, re.S)
+        if m:
+            return json.loads(m.group(1))
+        raise RuntimeError("AI-gu ma soo celin qaab sax ah. Fadlan mar kale isku day.")
+
+
+def generate_ai_quiz(user_id, subject, topic, difficulty, count, language):
+    check_and_consume_ai_quota(user_id)
+    count = max(3, min(12, int(count or 5)))
+    diff_label = {"easy": "Easy (Fudud)", "medium": "Medium (Dhexdhexaad)", "hard": "Hard (Adag)"}.get(difficulty, "Medium")
+    lang_label = {"so": "Somali", "en": "English", "ar": "Arabic"}.get(language, "Somali")
+    lib_hint = get_library_context_hint(f"{subject} {topic}", preferred_subject=subject)
+
+    sys_prompt = (
+        "You are an exam generator for high-school students. Return ONLY valid JSON.\n"
+        f"{lib_hint}"
+        "JSON schema:\n"
+        "{\n"
+        '  "title": "Quiz title",\n'
+        '  "questions": [\n'
+        "    {\n"
+        '      "type": "mcq" | "tf" | "fill" | "short",\n'
+        '      "question": "Question text",\n'
+        '      "options": ["A", "B", "C", "D"],\n'
+        '      "answer": "Exact correct option or short expected answer",\n'
+        '      "keywords": ["key1", "key2"],\n'
+        '      "explanation": "Clear explanation of why the answer is correct"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Include a mix of mcq (4 options), tf (2 options), fill (empty options []), and short (empty options [])."
+    )
+    prompt = (
+        f"Create a {count}-question quiz for Subject: {subject}. "
+        f"Topic: {topic or 'General key concepts for high school'}. "
+        f"Difficulty: {diff_label}. Language: {lang_label}."
+    )
+    raw = call_gemini_raw([{"role": "user", "parts": [{"text": prompt}]}], sys_prompt, json_mode=True, max_tokens=2800)
+    data = parse_json_from_ai(raw)
+    qs = data.get("questions", [])
+    if not qs:
+        raise RuntimeError("Su'aalo lama soo saarin. Mar kale isku day.")
+    return data
+
+
+def generate_ai_flashcards(user_id, subject, topic, count, language):
+    check_and_consume_ai_quota(user_id)
+    count = max(3, min(10, int(count or 5)))
+    lang_label = {"so": "Somali", "en": "English", "ar": "Arabic"}.get(language, "Somali")
+    sys_prompt = (
+        "You create concise high-school study flashcards. Return ONLY valid JSON:\n"
+        '{"cards": [{"question": "...", "answer": "..."}]}'
+    )
+    prompt = f"Generate {count} high-yield flashcards for Subject: {subject}. Topic/Source: {topic or 'Core definitions and formulas'}. Language: {lang_label}."
+    raw = call_gemini_raw([{"role": "user", "parts": [{"text": prompt}]}], sys_prompt, json_mode=True, max_tokens=2000)
+    data = parse_json_from_ai(raw)
+    cards = data.get("cards", [])
+    if not cards:
+        raise RuntimeError("Flashcards lama soo saarin.")
+    return cards
+
+
 def extract_subject_from_answer(answer_text):
+    subjects = get_subjects()
     first_line = answer_text.splitlines()[0] if answer_text else ""
     m = re.match(r"^\s*Subject\s*:\s*(.+)$", first_line, re.IGNORECASE)
     if m:
         raw = m.group(1).strip()
-        for s in SUBJECTS:
+        for s in subjects:
             if s.lower() in raw.lower():
                 return s
-    for s in SUBJECTS:
+    for s in subjects:
         if re.search(rf"\b{re.escape(s)}\b", answer_text[:250], re.IGNORECASE):
             return s
     return "Guud"
@@ -327,7 +736,7 @@ def cache_answer_for_save(user_id, subject, title, content):
     return token
 
 
-# ==================== TELEGRAM HTTP HELPERS (FOR MINI APP API) ====================
+# ==================== TELEGRAM HTTP HELPERS ====================
 def tg_api_post(method, payload=None, files=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
     if files:
@@ -338,6 +747,20 @@ def tg_api_post(method, payload=None, files=None):
     if not data.get("ok"):
         raise RuntimeError(data.get("description", "Telegram API error"))
     return data["result"]
+
+
+def download_telegram_file_bytes(file_id, max_bytes=12 * 1024 * 1024):
+    info = tg_api_post("getFile", {"file_id": file_id})
+    file_size = int(info.get("file_size") or 0)
+    if file_size > max_bytes:
+        raise RuntimeError("Faylku wuu ka weyn yahay xadka bilaashka ah (12MB). Fadlan soo dir cutub yar ama bogag kooban.")
+    file_path = info.get("file_path")
+    if not file_path:
+        raise RuntimeError("Faylka lama soo dejin karin.")
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
+    resp = requests.get(dl_url, timeout=45)
+    resp.raise_for_status()
+    return resp.content
 
 
 def send_pdf_to_chat_sync(chat_id, pdf_row):
@@ -362,6 +785,103 @@ def send_pdf_to_chat_sync(chat_id, pdf_row):
         })
         return
     raise RuntimeError("PDF-ka lama soo diri karin. Hubi in bot-ku Admin ka yahay Channel-ka.")
+
+
+def notify_users_new_book(pdf_row):
+    def _worker():
+        users = sb_safe_get("user_settings", "select=user_id,notify_enabled")
+        msg = (
+            f"📚 <b>Buug / Imtixaan Cusub ayaa lagu daray Library-ga!</b>\n\n"
+            f"🏫 {html.escape(str(pdf_row.get('class_name', '')))} • {html.escape(str(pdf_row.get('subject', '')))}\n"
+            f"📄 {html.escape(str(pdf_row.get('title', '')))}\n\n"
+            f"Ka fur <b>/library</b> ama Mini App-ka!"
+        )
+        for u in users:
+            if u.get("notify_enabled", True) is False:
+                continue
+            uid = u.get("user_id")
+            if not uid or int(uid) == ADMIN_ID:
+                continue
+            try:
+                tg_api_post("sendMessage", {"chat_id": int(uid), "text": msg, "parse_mode": "HTML"})
+                time.sleep(0.08)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+# ==================== FREE BACKGROUND NOTIFICATION SCHEDULER ====================
+def notification_scheduler_loop():
+    logger.info("Free notification scheduler started.")
+    while True:
+        try:
+            time.sleep(1800)
+            now_eat = datetime.now(timezone(timedelta(hours=3)))
+            today_iso = now_eat.date().isoformat()
+            users = sb_safe_get("user_settings", "select=*")
+
+            for u in users:
+                if u.get("notify_enabled", True) is False:
+                    continue
+                uid = u.get("user_id")
+                if not uid:
+                    continue
+
+                if 18 <= now_eat.hour <= 20 and str(u.get("last_daily_reminder") or "") != today_iso:
+                    parts = []
+                    exam_date = u.get("exam_date")
+                    if exam_date:
+                        try:
+                            diff = (date.fromisoformat(str(exam_date)[:10]) - now_eat.date()).days
+                            if diff in (14, 7, 3, 2, 1, 0):
+                                ename = html.escape(str(u.get("exam_name") or "Imtixaankaaga"))
+                                if diff == 0:
+                                    parts.append(f"🚨 <b>Maanta waa {ename}!</b> Nasiib wacan!")
+                                else:
+                                    parts.append(f"📅 <b>Xusuusin Imtixaan:</b> {ename} waxaa ka haray <b>{diff} maalmood</b>!")
+                        except Exception:
+                            pass
+
+                    plans = sb_safe_get("study_plans", f"user_id=eq.{uid}&is_done=eq.false&limit=3")
+                    if plans:
+                        p_lines = "\n".join(f"• {html.escape(p['subject'])}: {html.escape(p['task_title'])}" for p in plans)
+                        parts.append(f"⏰ <b>Waqtiga Waxbarashada:</b> Waxaa kuu harsan:\n{p_lines}")
+                    elif not parts:
+                        parts.append("⏱️ <b>Xusuusin Wax-akhris:</b> 25 daqiiqo oo wax-akhris ah maanta ku dhammaystir si Streak-gaagu u sii socdo!")
+
+                    if parts:
+                        parts.append("\n<i>(Si aad u damiso ogeysiisyada dir /notify)</i>")
+                        try:
+                            tg_api_post("sendMessage", {
+                                "chat_id": int(uid),
+                                "text": "\n\n".join(parts),
+                                "parse_mode": "HTML",
+                            })
+                            update_user_settings(uid, {"last_daily_reminder": today_iso})
+                        except Exception:
+                            pass
+
+                if now_eat.weekday() == 4 and 16 <= now_eat.hour <= 19 and str(u.get("last_weekly_report") or "") != today_iso:
+                    grades = sb_safe_get("exam_grades", f"user_id=eq.{uid}&select=score")
+                    if grades:
+                        total = sum(float(g.get("score") or 0) for g in grades)
+                        mins = int(u.get("study_minutes_total") or 0)
+                        streak = int(u.get("streak_days") or 0)
+                        msg = (
+                            f"📊 <b>Warbixinta Toddobaadlaha ah</b>\n\n"
+                            f"🎯 Wadarta dhibcahaaga: <b>{total:.1f} / 1200</b>\n"
+                            f"🔥 Streak-gaaga: <b>{streak} maalmood</b>\n"
+                            f"⏱️ Wadarta wax-akhriska: <b>{mins} daqiiqo</b>\n\n"
+                            f"Sii wad dedaalkaaga! Fur Mini App-ka si aad u aragto faahfaahinta."
+                        )
+                        try:
+                            tg_api_post("sendMessage", {"chat_id": int(uid), "text": msg, "parse_mode": "HTML"})
+                            update_user_settings(uid, {"last_weekly_report": today_iso})
+                        except Exception:
+                            pass
+        except Exception as e:
+            logger.warning("Scheduler tick error: %s", e)
 
 
 # ==================== TELEGRAM WEBAPP AUTH ====================
@@ -390,7 +910,7 @@ def verify_telegram_init_data(init_data):
 # ==================== MINI APP + HEALTH HTTP SERVER ====================
 class WebHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        return  # Keep Render logs clean
+        return
 
     def send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -405,7 +925,7 @@ class WebHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
             return {}
-        raw = self.rfile.read(min(length, 8 * 1024 * 1024))
+        raw = self.rfile.read(min(length, 14 * 1024 * 1024))
         return json.loads(raw.decode("utf-8"))
 
     def require_user(self):
@@ -425,15 +945,17 @@ class WebHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path == "/health":
-            return self.send_json(200, {"status": "ok"})
+            return self.send_json(200, {"status": "ok", "ai": get_ai_usage_summary()})
 
-        if path in ("/", "/index.html"):
-            if not os.path.exists(INDEX_HTML_PATH):
-                return self.send_json(404, {"error": "index.html lama helin."})
-            with open(INDEX_HTML_PATH, "rb") as f:
+        if path in STATIC_FILES:
+            fname, ctype = STATIC_FILES[path]
+            fpath = os.path.join(BASE_DIR, fname)
+            if not os.path.exists(fpath):
+                return self.send_json(404, {"error": f"{fname} lama helin."})
+            with open(fpath, "rb") as f:
                 data = f.read()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
@@ -445,22 +967,61 @@ class WebHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             uid = int(user["id"])
+            fname = user.get("first_name", "Arday")
             try:
-                settings = get_or_create_settings(uid)
+                cfg = get_app_config()
+                settings = get_or_create_settings(uid, first_name=fname)
                 notes = sb_request("GET", "saved_notes", f"user_id=eq.{uid}&order=created_at.desc&limit=200")
                 grades = sb_request("GET", "exam_grades", f"user_id=eq.{uid}&select=*")
                 pdfs = sb_request("GET", "pdf_library", "order=created_at.desc&limit=300")
-                return self.send_json(200, {
+                favorites = [int(r["pdf_id"]) for r in sb_safe_get("favorite_pdfs", f"user_id=eq.{uid}&select=pdf_id")]
+                flashcards = sb_safe_get("flashcards", f"user_id=eq.{uid}&order=created_at.desc&limit=200")
+                quizzes = sb_safe_get("ai_quizzes", f"user_id=eq.{uid}&order=created_at.desc&limit=50")
+                plans = sb_safe_get("study_plans", f"user_id=eq.{uid}&order=is_done.asc,created_at.desc&limit=150")
+                challenges = get_daily_challenges_for_user(uid)
+                ai_status = get_ai_usage_summary(uid)
+
+                payload = {
                     "user": {
                         "id": uid,
-                        "first_name": user.get("first_name", "Arday"),
+                        "first_name": fname,
+                        "username": user.get("username", ""),
                         "is_admin": uid == ADMIN_ID,
+                    },
+                    "config": {
+                        "subjects": cfg["subjects"],
+                        "classes": cfg["classes"],
+                        "ai_enabled": cfg["ai_enabled"],
                     },
                     "settings": settings,
                     "notes": notes,
                     "grades": grades,
                     "pdfs": pdfs,
-                })
+                    "favorites": favorites,
+                    "flashcards": flashcards,
+                    "quizzes": quizzes,
+                    "plans": plans,
+                    "challenges": challenges,
+                    "ai_status": ai_status,
+                }
+
+                if uid == ADMIN_ID:
+                    all_users = sb_safe_get("user_settings", "select=user_id")
+                    all_notes = sb_safe_get("saved_notes", "select=id")
+                    all_quizzes = sb_safe_get("ai_quizzes", "select=id")
+                    pending_subs = sb_safe_get("pdf_submissions", "status=eq.pending&order=id.desc&limit=50")
+                    ai_logs = sb_safe_get("ai_usage_log", "order=usage_date.desc&limit=50")
+                    payload["admin"] = {
+                        "users_count": len(all_users),
+                        "notes_count": len(all_notes),
+                        "pdfs_count": len(pdfs),
+                        "quizzes_count": len(all_quizzes),
+                        "pending_submissions": pending_subs,
+                        "ai_today_total": ai_status["global_today"],
+                        "ai_all_total": sum(int(x.get("requests_count") or 0) for x in ai_logs),
+                    }
+
+                return self.send_json(200, payload)
             except Exception as e:
                 return self.send_json(500, {"error": str(e)})
 
@@ -486,9 +1047,10 @@ class WebHandler(BaseHTTPRequestHandler):
                 if exam_type not in EXAMS:
                     return self.send_json(400, {"error": "Imtixaan aan sax ahayn."})
                 max_val = EXAMS[exam_type]["per_sub"]
+                valid_subjects = set(get_subjects())
                 rows = []
                 for sub, val in scores.items():
-                    if sub not in SUBJECTS:
+                    if sub not in valid_subjects:
                         continue
                     num = max(0.0, min(float(max_val), float(val)))
                     rows.append({
@@ -505,7 +1067,8 @@ class WebHandler(BaseHTTPRequestHandler):
                         payload=rows,
                         prefer="resolution=merge-duplicates,return=minimal",
                     )
-                return self.send_json(200, {"ok": True})
+                    award_xp_and_streak(uid, xp_gain=15, touch_streak=True)
+                return self.send_json(200, {"ok": True, "settings": get_or_create_settings(uid)})
 
             if path == "/api/notes":
                 title = str(body.get("title", "")).strip()[:160]
@@ -526,7 +1089,8 @@ class WebHandler(BaseHTTPRequestHandler):
                     },
                     prefer="return=representation",
                 )
-                return self.send_json(200, {"note": created[0]})
+                settings = award_xp_and_streak(uid, xp_gain=10, touch_streak=True)
+                return self.send_json(200, {"note": created[0], "settings": settings})
 
             if path == "/api/send_pdf":
                 pdf_id = int(body.get("pdf_id", 0))
@@ -535,6 +1099,21 @@ class WebHandler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": "PDF-ka lama helin."})
                 send_pdf_to_chat_sync(uid, rows[0])
                 return self.send_json(200, {"ok": True})
+
+            if path == "/api/favorites":
+                pdf_id = int(body.get("pdf_id", 0))
+                existing = sb_safe_get("favorite_pdfs", f"user_id=eq.{uid}&pdf_id=eq.{pdf_id}")
+                if existing:
+                    sb_request("DELETE", "favorite_pdfs", f"user_id=eq.{uid}&pdf_id=eq.{pdf_id}")
+                    return self.send_json(200, {"ok": True, "favorited": False})
+                sb_request(
+                    "POST",
+                    "favorite_pdfs",
+                    "on_conflict=user_id,pdf_id",
+                    payload={"user_id": uid, "pdf_id": pdf_id},
+                    prefer="resolution=merge-duplicates,return=minimal",
+                )
+                return self.send_json(200, {"ok": True, "favorited": True})
 
             if path == "/api/send_report_card":
                 b64 = body.get("image_base64", "")
@@ -549,7 +1128,318 @@ class WebHandler(BaseHTTPRequestHandler):
                 )
                 return self.send_json(200, {"ok": True})
 
+            if path == "/api/study_session":
+                mins = max(1, min(240, int(body.get("minutes", 0))))
+                xp = max(5, mins)
+                settings = award_xp_and_streak(uid, xp_gain=xp, minutes_gain=mins, touch_streak=True)
+                update_daily_challenge(uid, "study_25", mins)
+                return self.send_json(200, {
+                    "ok": True,
+                    "settings": settings,
+                    "challenges": get_daily_challenges_for_user(uid),
+                })
+
+            if path == "/api/challenges/claim":
+                ckey = str(body.get("key", ""))
+                cdef = next((c for c in DAILY_CHALLENGE_DEFS if c["key"] == ckey), None)
+                if not cdef:
+                    return self.send_json(400, {"error": "Tartan aan jirin."})
+                t = today_str()
+                rows = sb_safe_get("daily_challenges", f"user_id=eq.{uid}&challenge_date=eq.{t}&challenge_key=eq.{ckey}&limit=1")
+                if not rows or int(rows[0].get("progress") or 0) < cdef["target"]:
+                    return self.send_json(400, {"error": "Weli ma aadan dhammaystirin tartankan."})
+                if rows[0].get("claimed"):
+                    return self.send_json(400, {"error": "Abaalmarintan horay ayaad u qaadatay."})
+                sb_request("PATCH", "daily_challenges", f"id=eq.{rows[0]['id']}", payload={"claimed": True})
+                settings = award_xp_and_streak(uid, xp_gain=cdef["xp"], touch_streak=True)
+                return self.send_json(200, {
+                    "ok": True,
+                    "xp_awarded": cdef["xp"],
+                    "settings": settings,
+                    "challenges": get_daily_challenges_for_user(uid),
+                })
+
+            if path == "/api/flashcards":
+                subject = str(body.get("subject", "Guud")).strip() or "Guud"
+                q = str(body.get("question", "")).strip()[:500]
+                a = str(body.get("answer", "")).strip()[:1200]
+                if not q or not a:
+                    return self.send_json(400, {"error": "Su'aasha iyo jawaabta waa qasab."})
+                created = sb_request(
+                    "POST",
+                    "flashcards",
+                    payload={"user_id": uid, "subject": subject, "question": q, "answer": a, "status": "hard"},
+                    prefer="return=representation",
+                )
+                return self.send_json(200, {"card": created[0]})
+
+            if path == "/api/ai/flashcards":
+                settings = get_or_create_settings(uid)
+                subject = str(body.get("subject", "Guud")).strip() or "Guud"
+                topic = str(body.get("topic", "")).strip()[:600]
+                count = int(body.get("count", 5))
+                lang = body.get("language") or settings.get("language") or "so"
+                cards = generate_ai_flashcards(uid, subject, topic, count, lang)
+                rows_to_insert = [
+                    {
+                        "user_id": uid,
+                        "subject": subject,
+                        "question": str(c.get("question", ""))[:500],
+                        "answer": str(c.get("answer", ""))[:1200],
+                        "status": "hard",
+                    }
+                    for c in cards if c.get("question") and c.get("answer")
+                ]
+                saved = sb_request("POST", "flashcards", payload=rows_to_insert, prefer="return=representation")
+                return self.send_json(200, {"cards": saved, "ai_status": get_ai_usage_summary(uid)})
+
+            if path == "/api/plans":
+                subject = str(body.get("subject", "Guud")).strip() or "Guud"
+                task_title = str(body.get("task_title", "")).strip()[:200]
+                plan_type = body.get("plan_type", "daily")
+                if plan_type not in ("daily", "weekly", "monthly"):
+                    plan_type = "daily"
+                due_date = body.get("due_date") or None
+                priority = body.get("priority", "normal")
+                if not task_title:
+                    return self.send_json(400, {"error": "Qor hawsha waxbarashada."})
+                created = sb_request(
+                    "POST",
+                    "study_plans",
+                    payload={
+                        "user_id": uid,
+                        "subject": subject,
+                        "task_title": task_title,
+                        "plan_type": plan_type,
+                        "due_date": due_date,
+                        "priority": priority,
+                        "is_done": False,
+                    },
+                    prefer="return=representation",
+                )
+                return self.send_json(200, {"plan": created[0]})
+
+            if path == "/api/plans/auto":
+                weak_subjects = body.get("weak_subjects") or []
+                plan_type = body.get("plan_type", "daily")
+                if not weak_subjects:
+                    weak_subjects = get_subjects()[:3]
+                today = date.today()
+                rows = []
+                for idx, sub in enumerate(weak_subjects[:4]):
+                    d = (today + timedelta(days=idx if plan_type != "daily" else 0)).isoformat()
+                    rows.append({
+                        "user_id": uid,
+                        "subject": str(sub),
+                        "task_title": f"Muraajaco 30 daqiiqo + 5 su'aalood ({sub})",
+                        "plan_type": plan_type,
+                        "due_date": d,
+                        "priority": "high",
+                        "is_done": False,
+                    })
+                created = sb_request("POST", "study_plans", payload=rows, prefer="return=representation")
+                return self.send_json(200, {"plans": created})
+
+            if path == "/api/ai/ask":
+                settings = get_or_create_settings(uid)
+                prompt = str(body.get("prompt", "")).strip()
+                subject = str(body.get("subject", "")).strip() or None
+                lang = body.get("language") or settings.get("language") or "so"
+                mode = body.get("mode") or settings.get("mode") or "balanced"
+                media_b64 = body.get("media_base64")
+                mime_type = body.get("mime_type") or "image/jpeg"
+                is_hw = bool(body.get("is_homework_photo"))
+
+                media_bytes = None
+                if media_b64:
+                    media_bytes = base64.b64decode(media_b64)
+                    if len(media_bytes) > 10 * 1024 * 1024:
+                        return self.send_json(400, {"error": "Faylku wuu ka weyn yahay 10MB."})
+
+                if not prompt and not media_bytes:
+                    return self.send_json(400, {"error": "Qor su'aal ama soo geli sawir/PDF."})
+
+                full_prompt = f"[{subject}] {prompt}" if (subject and subject != "Guud") else prompt
+                answer = call_gemini(
+                    uid,
+                    full_prompt,
+                    media_bytes=media_bytes,
+                    mime_type=mime_type,
+                    mode=mode,
+                    language=lang,
+                    is_homework_photo=is_hw or (media_bytes is not None and mime_type.startswith("image/")),
+                    preferred_subject=subject,
+                )
+                detected_sub = extract_subject_from_answer(answer)
+                return self.send_json(200, {
+                    "answer": answer,
+                    "subject": detected_sub,
+                    "ai_status": get_ai_usage_summary(uid),
+                    "settings": get_or_create_settings(uid),
+                    "challenges": get_daily_challenges_for_user(uid),
+                })
+
+            if path == "/api/ai/pdf_notes":
+                pdf_id = int(body.get("pdf_id", 0))
+                rows = sb_request("GET", "pdf_library", f"id=eq.{pdf_id}&limit=1")
+                if not rows:
+                    return self.send_json(404, {"error": "Buugga PDF lama helin."})
+                pdf_row = rows[0]
+                if not pdf_row.get("file_id"):
+                    return self.send_json(400, {"error": "Buuggan file_id ma laha."})
+                pdf_bytes = download_telegram_file_bytes(pdf_row["file_id"])
+                prompt = (
+                    f"Buuggan waa {pdf_row['class_name']} - {pdf_row['subject']} ({pdf_row['title']}). "
+                    "Ka soo saar Notes Af-Soomaali ah oo kooban: "
+                    "1) Casharro kooban, 2) Qeexitaannada muhiimka ah, 3) Formulas/Qaacidooyinka, 4) Tusaalooyin cad."
+                )
+                answer = call_gemini(
+                    uid,
+                    prompt,
+                    media_bytes=pdf_bytes,
+                    mime_type="application/pdf",
+                    mode="somali",
+                    language="so",
+                    preferred_subject=pdf_row["subject"],
+                    use_history=False,
+                )
+                created = sb_request(
+                    "POST",
+                    "saved_notes",
+                    payload={
+                        "user_id": uid,
+                        "subject": pdf_row["subject"],
+                        "title": f"AI Notes: {pdf_row['title']}"[:150],
+                        "content": answer,
+                        "tags": "#AI #PDF",
+                    },
+                    prefer="return=representation",
+                )
+                return self.send_json(200, {
+                    "note": created[0],
+                    "ai_status": get_ai_usage_summary(uid),
+                })
+
+            if path == "/api/ai/quiz":
+                settings = get_or_create_settings(uid)
+                subject = str(body.get("subject", "Mathematics")).strip()
+                topic = str(body.get("topic", "")).strip()[:200]
+                difficulty = body.get("difficulty", "medium")
+                count = int(body.get("count", 5))
+                lang = body.get("language") or settings.get("language") or "so"
+                quiz = generate_ai_quiz(uid, subject, topic, difficulty, count, lang)
+                return self.send_json(200, {"quiz": quiz, "ai_status": get_ai_usage_summary(uid)})
+
+            if path == "/api/quizzes":
+                subject = str(body.get("subject", "Guud")).strip()
+                difficulty = str(body.get("difficulty", "medium")).strip()
+                score = int(body.get("score", 0))
+                total = max(1, int(body.get("total", 1)))
+                questions_json = body.get("questions_json") or []
+                created = sb_request(
+                    "POST",
+                    "ai_quizzes",
+                    payload={
+                        "user_id": uid,
+                        "subject": subject,
+                        "difficulty": difficulty,
+                        "score": score,
+                        "total": total,
+                        "questions_json": questions_json,
+                    },
+                    prefer="return=representation",
+                )
+                xp = 15 + (score * 5)
+                settings = award_xp_and_streak(uid, xp_gain=xp, touch_streak=True)
+                update_daily_challenge(uid, "complete_quiz", 1)
+                return self.send_json(200, {
+                    "quiz": created[0],
+                    "xp_awarded": xp,
+                    "settings": settings,
+                    "challenges": get_daily_challenges_for_user(uid),
+                })
+
+            if path == "/api/admin/action":
+                if uid != ADMIN_ID:
+                    return self.send_json(403, {"error": "⛔ Maamulaha oo keliya ayaa geli kara."})
+                action = body.get("action")
+
+                if action == "delete_pdf":
+                    pid = int(body.get("pdf_id", 0))
+                    sb_request("DELETE", "pdf_library", f"id=eq.{pid}")
+                    return self.send_json(200, {"ok": True})
+
+                if action in ("approve_book", "approve_exam", "reject_sub"):
+                    sid = int(body.get("sub_id", 0))
+                    rows = sb_request("GET", "pdf_submissions", f"id=eq.{sid}&limit=1")
+                    if not rows:
+                        return self.send_json(404, {"error": "Codsiga lama helin."})
+                    sub = rows[0]
+                    if action == "reject_sub":
+                        sb_request("PATCH", "pdf_submissions", f"id=eq.{sid}", payload={"status": "rejected"})
+                        try:
+                            tg_api_post("sendMessage", {
+                                "chat_id": int(sub["user_id"]),
+                                "text": f"❌ Maamuluhu ma ansixin faylkii aad soo dirtay ({sub['title']}).",
+                            })
+                        except Exception:
+                            pass
+                        return self.send_json(200, {"ok": True})
+
+                    cat = "book" if action == "approve_book" else "past_exam"
+                    cap = f"📚 {sub['class_name']} • {sub['subject']} | {sub['title']}"
+                    sent_msg_id = None
+                    if CHANNEL_ID:
+                        method = "sendPhoto" if sub.get("file_type") == "photo" else "sendDocument"
+                        field = "photo" if sub.get("file_type") == "photo" else "document"
+                        res = tg_api_post(method, {"chat_id": CHANNEL_ID, field: sub["file_id"], "caption": cap})
+                        sent_msg_id = res.get("message_id")
+                    new_pdf = sb_request(
+                        "POST",
+                        "pdf_library",
+                        payload={
+                            "class_name": sub["class_name"],
+                            "subject": sub["subject"],
+                            "category": cat,
+                            "title": sub["title"],
+                            "channel_msg_id": sent_msg_id,
+                            "file_id": sub["file_id"],
+                            "uploaded_by": sub["user_id"],
+                        },
+                        prefer="return=representation",
+                    )
+                    sb_request("PATCH", "pdf_submissions", f"id=eq.{sid}", payload={"status": "approved"})
+                    try:
+                        tg_api_post("sendMessage", {
+                            "chat_id": int(sub["user_id"]),
+                            "text": f"🎉 Mahadsanid! Faylkii aad soo dirtay ({sub['title']}) waa la ansixiyay waxaana lagu daray Library-ga.",
+                        })
+                    except Exception:
+                        pass
+                    if new_pdf:
+                        notify_users_new_book(new_pdf[0])
+                    return self.send_json(200, {"ok": True, "pdf": new_pdf[0] if new_pdf else None})
+
+                if action == "toggle_ai":
+                    enabled = bool(body.get("enabled", True))
+                    set_app_config("ai_enabled", enabled)
+                    return self.send_json(200, {"ok": True, "ai_enabled": enabled})
+
+                if action == "save_config":
+                    subs = [str(x).strip() for x in (body.get("subjects") or []) if str(x).strip()]
+                    clss = [str(x).strip() for x in (body.get("classes") or []) if str(x).strip()]
+                    if subs:
+                        set_app_config("subjects", subs)
+                    if clss:
+                        set_app_config("classes", clss)
+                    cfg = get_app_config(force=True)
+                    return self.send_json(200, {"ok": True, "config": {"subjects": cfg["subjects"], "classes": cfg["classes"]}})
+
+                return self.send_json(400, {"error": "Action aan la aqoon."})
+
             return self.send_json(404, {"error": "Not found"})
+        except AIQuotaExceededError as e:
+            return self.send_json(429, {"error": str(e), "quota_exceeded": True, "ai_status": get_ai_usage_summary(uid)})
         except Exception as e:
             logger.error("API POST error on %s: %s", path, e)
             return self.send_json(500, {"error": str(e)})
@@ -561,28 +1451,58 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         uid = int(user["id"])
 
-        m = re.match(r"^/api/notes/(\d+)$", path)
-        if not m:
-            return self.send_json(404, {"error": "Not found"})
-        note_id = int(m.group(1))
         try:
             body = self.read_json_body()
-            payload = {
-                "subject": str(body.get("subject", "Guud")).strip() or "Guud",
-                "title": str(body.get("title", "")).strip()[:160],
-                "content": str(body.get("content", "")).strip(),
-                "tags": str(body.get("tags", "")).strip()[:120],
-            }
-            updated = sb_request(
-                "PATCH",
-                "saved_notes",
-                f"id=eq.{note_id}&user_id=eq.{uid}",
-                payload=payload,
-                prefer="return=representation",
-            )
-            if not updated:
-                return self.send_json(404, {"error": "Qoraalka lama helin."})
-            return self.send_json(200, {"note": updated[0]})
+
+            m = re.match(r"^/api/notes/(\d+)$", path)
+            if m:
+                note_id = int(m.group(1))
+                payload = {
+                    "subject": str(body.get("subject", "Guud")).strip() or "Guud",
+                    "title": str(body.get("title", "")).strip()[:160],
+                    "content": str(body.get("content", "")).strip(),
+                    "tags": str(body.get("tags", "")).strip()[:120],
+                }
+                updated = sb_request("PATCH", "saved_notes", f"id=eq.{note_id}&user_id=eq.{uid}", payload=payload, prefer="return=representation")
+                if not updated:
+                    return self.send_json(404, {"error": "Qoraalka lama helin."})
+                return self.send_json(200, {"note": updated[0]})
+
+            m = re.match(r"^/api/flashcards/(\d+)$", path)
+            if m:
+                cid = int(m.group(1))
+                status = "known" if body.get("status") == "known" else "hard"
+                next_rev = (datetime.now(timezone.utc) + timedelta(days=3 if status == "known" else 0)).isoformat()
+                updated = sb_request(
+                    "PATCH",
+                    "flashcards",
+                    f"id=eq.{cid}&user_id=eq.{uid}",
+                    payload={"status": status, "next_review": next_rev},
+                    prefer="return=representation",
+                )
+                settings = award_xp_and_streak(uid, xp_gain=3, touch_streak=True)
+                update_daily_challenge(uid, "review_cards", 1)
+                return self.send_json(200, {
+                    "card": updated[0] if updated else None,
+                    "settings": settings,
+                    "challenges": get_daily_challenges_for_user(uid),
+                })
+
+            m = re.match(r"^/api/plans/(\d+)$", path)
+            if m:
+                pid = int(m.group(1))
+                is_done = bool(body.get("is_done", False))
+                updated = sb_request(
+                    "PATCH",
+                    "study_plans",
+                    f"id=eq.{pid}&user_id=eq.{uid}",
+                    payload={"is_done": is_done},
+                    prefer="return=representation",
+                )
+                settings = award_xp_and_streak(uid, xp_gain=10 if is_done else 0, touch_streak=is_done)
+                return self.send_json(200, {"plan": updated[0] if updated else None, "settings": settings})
+
+            return self.send_json(404, {"error": "Not found"})
         except Exception as e:
             return self.send_json(500, {"error": str(e)})
 
@@ -593,13 +1513,18 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         uid = int(user["id"])
 
-        m = re.match(r"^/api/notes/(\d+)$", path)
-        if not m:
-            return self.send_json(404, {"error": "Not found"})
-        note_id = int(m.group(1))
         try:
-            sb_request("DELETE", "saved_notes", f"id=eq.{note_id}&user_id=eq.{uid}")
-            return self.send_json(200, {"ok": True})
+            for pattern, table in (
+                (r"^/api/notes/(\d+)$", "saved_notes"),
+                (r"^/api/flashcards/(\d+)$", "flashcards"),
+                (r"^/api/plans/(\d+)$", "study_plans"),
+            ):
+                m = re.match(pattern, path)
+                if m:
+                    rid = int(m.group(1))
+                    sb_request("DELETE", table, f"id=eq.{rid}&user_id=eq.{uid}")
+                    return self.send_json(200, {"ok": True})
+            return self.send_json(404, {"error": "Not found"})
         except Exception as e:
             return self.send_json(500, {"error": str(e)})
 
@@ -614,13 +1539,17 @@ def start_web_server():
 def main_menu_keyboard():
     rows = []
     if WEBAPP_URL:
-        rows.append([InlineKeyboardButton("📱 Fur E-Note & Grade App", web_app=WebAppInfo(url=WEBAPP_URL))])
+        rows.append([InlineKeyboardButton("🚀 Fur Mahad AI App (Casri)", web_app=WebAppInfo(url=WEBAPP_URL))])
     rows.append([
         InlineKeyboardButton("📚 PDF Library", callback_data="open_lib"),
         InlineKeyboardButton("📊 Dhibcahayga", callback_data="open_scores"),
     ])
     rows.append([
-        InlineKeyboardButton("⚙️ Qaabka Jawaabta", callback_data="open_mode"),
+        InlineKeyboardButton("⚙️ Qaabka AI", callback_data="open_mode"),
+        InlineKeyboardButton("🌐 Luuqadda", callback_data="open_lang"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔔 Ogeysiisyada", callback_data="toggle_notify"),
         InlineKeyboardButton("📤 Soo dir PDF", callback_data="open_submit"),
     ])
     return InlineKeyboardMarkup(rows)
@@ -646,27 +1575,32 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     first = html.escape(update.effective_user.first_name or "Arday")
     try:
-        settings = await asyncio.to_thread(get_or_create_settings, uid)
+        settings = await asyncio.to_thread(get_or_create_settings, uid, update.effective_user.first_name)
         mode_label = MODES.get(settings.get("mode", "balanced"), MODES["balanced"])
+        lang_label = LANGUAGES.get(settings.get("language", "so"), LANGUAGES["so"])
+        xp = int(settings.get("xp") or 0)
+        lvl = int(settings.get("level") or 1)
     except Exception:
-        mode_label = MODES["balanced"]
+        mode_label, lang_label, xp, lvl = MODES["balanced"], LANGUAGES["so"], 0, 1
 
     text = (
         f"👋 <b>Ku soo dhowow {first}!</b>\n"
-        f"Waxaad ku jirtaa <b>Mahad AI E-Note &amp; Grade</b> (12-ka Maado).\n\n"
-        f"📸 <b>Sawir soo dir</b> ama <b>su'aal qor</b> si AI-gu tallaabo-tallaabo kuugu xalliyo.\n"
-        f"💾 Jawaab kasta waxaad ku kaydin kartaa <b>E-Notes</b>.\n"
-        f"📊 <b>Mini App-ka</b> waxaad ka heli doontaa: Dhibcaha 4-ta imtixaan, qiimaynta 3-da midab, Garaafka, Countdown, Study Timer, iyo Warqadda Natiijada.\n\n"
-        f"⚙️ Qaabka hadda: <b>{mode_label}</b>\n\n"
-        f"<b>Amarrada degdegga ah:</b>\n"
-        f"• /library — Buugaagta PDF &amp; Imtixaanno hore\n"
+        f"Waxaad ku jirtaa <b>Mahad AI E-Note &amp; Grade</b> (Casri • Bilaash 100%).\n\n"
+        f"🧠 <b>AI Macallin:</b> Soo dir <b>Qoraal, Sawir shaqo-guri, PDF, ama Cod (Voice)</b> si tallaabo-tallaabo laguu sharxo.\n"
+        f"📱 <b>Mini App-ka:</b> Imtixaanno AI, Flashcards, Notes + Cod (Audio), Qorshe Waxbarasho, Study Timer, XP &amp; Badges, iyo PDF Library.\n\n"
+        f"⚙️ Qaabka: <b>{mode_label}</b> • 🌐 <b>{lang_label}</b>\n"
+        f"🏆 Level <b>{lvl}</b> ({xp} XP)\n\n"
+        f"<b>Amarrada:</b>\n"
+        f"• /library — Buugaagta PDF &amp; Imtixaanno\n"
         f"• /scores — Warbixinta dhibcahaaga\n"
-        f"• /mode — Beddel qaabka jawaabta AI\n"
-        f"• /submit — Soo dir buug ama imtixaan cusub\n"
-        f"• /clear — Nadiifi xusuusta sheekada AI"
+        f"• /mode — Beddel qaabka AI\n"
+        f"• /lang — Dooro Somali / English / Arabic\n"
+        f"• /notify — Daar / Dami ogeysiisyada\n"
+        f"• /submit — Soo dir buug ama imtixaan\n"
+        f"• /clear — Nadiifi xusuusta AI"
     )
     if uid == ADMIN_ID:
-        text += "\n\n👑 <b>Admin:</b> /addpdf • /delpdf • /stats"
+        text += "\n\n👑 <b>Admin:</b> /addpdf • /delpdf • /stats (+ Admin Panel gudaha App-ka)"
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=main_menu_keyboard())
 
 
@@ -680,11 +1614,34 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("⚙️ <b>Dooro qaabka jawaabaha AI:</b>", parse_mode="HTML", reply_markup=kb)
 
 
+async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🇸🇴 Af-Soomaali", callback_data="set_lang:so")],
+        [InlineKeyboardButton("🇬🇧 English", callback_data="set_lang:en")],
+        [InlineKeyboardButton("🇸🇦 العربية (Arabic)", callback_data="set_lang:ar")],
+    ])
+    msg = update.message or update.callback_query.message
+    await msg.reply_text("🌐 <b>Dooro luuqadda AI Macallinka:</b>", parse_mode="HTML", reply_markup=kb)
+
+
+async def cmd_notify(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    msg = update.message or update.callback_query.message
+    try:
+        s = await asyncio.to_thread(get_or_create_settings, uid)
+        new_val = not bool(s.get("notify_enabled", True))
+        await asyncio.to_thread(update_user_settings, uid, {"notify_enabled": new_val})
+        state = "🔔 <b>SHIDAN (ON)</b>" if new_val else "🔕 <b>DAMISAN (OFF)</b>"
+        await msg.reply_text(f"Ogeysiisyada Telegram hadda waa: {state}", parse_mode="HTML")
+    except Exception as e:
+        await msg.reply_text(f"❌ Qalad: {e}")
+
+
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     USER_HISTORY.pop(uid, None)
     USER_FLOW.pop(uid, None)
-    await update.message.reply_text("🧹 Xusuustii sheekada AI waa la nadiifiyay. Su'aal ama sawir cusub soo dir!")
+    await update.message.reply_text("🧹 Xusuustii sheekada AI waa la nadiifiyay. Su'aal, cod, PDF, ama sawir cusub soo dir!")
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -695,13 +1652,14 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def build_scores_report(uid):
     settings = await asyncio.to_thread(get_or_create_settings, uid)
     grades = await asyncio.to_thread(sb_request, "GET", "exam_grades", f"user_id=eq.{uid}&select=*")
+    subjects = get_subjects()
     by_exam = {k: {} for k in EXAMS}
     for g in grades:
         if g["exam_type"] in by_exam:
             by_exam[g["exam_type"]][g["subject"]] = float(g["score"])
 
     overall = 0.0
-    lines = ["📊 <b>Warbixinta Dhibcahaaga (12 Maado)</b>\n"]
+    lines = ["📊 <b>Warbixinta Dhibcahaaga</b>\n"]
     for k, ex in EXAMS.items():
         s = sum(by_exam[k].values())
         overall += s
@@ -713,9 +1671,8 @@ async def build_scores_report(uid):
     pass_rem = max(0.0, 600.0 - overall)
     goal_rem = max(0.0, goal - overall)
 
-    # Best, worst, weak subjects
     sub_stats = []
-    for sub in SUBJECTS:
+    for sub in subjects:
         tot, mx = 0.0, 0
         for k, ex in EXAMS.items():
             if sub in by_exam[k]:
@@ -741,7 +1698,7 @@ async def build_scores_report(uid):
         else:
             lines.append("✅ Ma jirto maado ka hoosaysa 50%!")
     else:
-        lines.append("\nℹ️ Fur Mini App-ka (📊 Dhibco) si aad u geliso dhibcahaaga.")
+        lines.append("\nℹ️ Fur Mini App-ka (📊 Dhibco) si aad u geliso dhibcahaaga dhabta ah.")
 
     return "\n".join(lines)
 
@@ -757,20 +1714,19 @@ async def cmd_scores(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"❌ Qalad: {e}")
 
 
-# ==================== PDF LIBRARY FLOW ====================
 async def show_library_classes(msg):
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(c, callback_data=f"lib_cls:{c}") for c in CLASSES[:2]],
-        [InlineKeyboardButton(c, callback_data=f"lib_cls:{c}") for c in CLASSES[2:]],
-    ])
-    await msg.reply_text("📚 <b>PDF Library</b>\nDooro fasalkaaga:", parse_mode="HTML", reply_markup=kb)
+    classes = get_classes()
+    rows = [
+        [InlineKeyboardButton(c, callback_data=f"lib_cls:{c}") for c in classes[i:i + 2]]
+        for i in range(0, len(classes), 2)
+    ]
+    await msg.reply_text("📚 <b>PDF Library</b>\nDooro fasalkaaga:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_library(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_library_classes(update.message)
 
 
-# ==================== STUDENT SUBMISSION FLOW (/submit) ====================
 async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     USER_FLOW[uid] = {"type": "submit"}
@@ -785,30 +1741,27 @@ async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ==================== ADMIN COMMANDS (/addpdf, /delpdf, /stats) ====================
 async def cmd_addpdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid != ADMIN_ID:
         return await update.message.reply_text("⛔ Amarkan maamulaha (Admin) oo keliya ayuu u furan yahay.")
-
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(c, callback_data=f"add_cls:{c}") for c in CLASSES[:2]],
-        [InlineKeyboardButton(c, callback_data=f"add_cls:{c}") for c in CLASSES[2:]],
-    ])
-    await update.message.reply_text("👑 <b>Ku dar PDF Cusub</b>\n1) Dooro Fasalka:", parse_mode="HTML", reply_markup=kb)
+    classes = get_classes()
+    rows = [
+        [InlineKeyboardButton(c, callback_data=f"add_cls:{c}") for c in classes[i:i + 2]]
+        for i in range(0, len(classes), 2)
+    ]
+    await update.message.reply_text("👑 <b>Ku dar PDF Cusub</b>\n1) Dooro Fasalka:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_delpdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid != ADMIN_ID:
         return await update.message.reply_text("⛔ Amarkan Admin oo keliya ayuu u furan yahay.")
-
     try:
         if context.args and context.args[0].isdigit():
             pid = int(context.args[0])
             await asyncio.to_thread(sb_request, "DELETE", "pdf_library", f"id=eq.{pid}")
             return await update.message.reply_text(f"🗑️ PDF #{pid} waa la tirtiray.")
-
         rows = await asyncio.to_thread(sb_request, "GET", "pdf_library", "order=id.desc&limit=15")
         if not rows:
             return await update.message.reply_text("📚 Library-gu hadda wuu madhan yahay.")
@@ -825,13 +1778,13 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid != ADMIN_ID:
         return await update.message.reply_text("⛔ Amarkan Admin oo keliya ayuu u furan yahay.")
-
     try:
         users = await asyncio.to_thread(sb_request, "GET", "user_settings", "select=user_id")
         notes = await asyncio.to_thread(sb_request, "GET", "saved_notes", "select=id")
         grades = await asyncio.to_thread(sb_request, "GET", "exam_grades", "select=id")
         pdfs = await asyncio.to_thread(sb_request, "GET", "pdf_library", "select=id")
         subs = await asyncio.to_thread(sb_request, "GET", "pdf_submissions", "status=eq.pending&select=id")
+        ai_sum = await asyncio.to_thread(get_ai_usage_summary)
 
         text = (
             "📈 <b>Tirakoobka Bot-ka (Admin)</b>\n\n"
@@ -839,7 +1792,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📓 E-Notes la kaydiyay: <b>{len(notes)}</b>\n"
             f"📊 Dhibco la geliyay: <b>{len(grades)}</b>\n"
             f"📚 PDF-yada Library-ga: <b>{len(pdfs)}</b>\n"
-            f"📥 Codsiyo sugaya Approve: <b>{len(subs)}</b>"
+            f"📥 Codsiyo sugaya Approve: <b>{len(subs)}</b>\n"
+            f"🤖 Isticmaalka AI maanta: <b>{ai_sum['global_today']} / {ai_sum['global_limit']}</b>"
         )
         await update.message.reply_text(text, parse_mode="HTML")
     except Exception as e:
@@ -859,10 +1813,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await cmd_scores(update, context)
     if data == "open_mode":
         return await cmd_mode(update, context)
+    if data == "open_lang":
+        return await cmd_lang(update, context)
+    if data == "toggle_notify":
+        return await cmd_notify(update, context)
     if data == "open_submit":
         return await cmd_submit(update, context)
 
-    # Set AI Mode
     if data.startswith("set_mode:"):
         mode = data.split(":", 1)[1]
         if mode in MODES:
@@ -870,7 +1827,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"✅ Qaabka jawaabta waxaa loo beddelay: <b>{MODES[mode]}</b>", parse_mode="HTML")
         return
 
-    # Save AI Answer to E-Notes
+    if data.startswith("set_lang:"):
+        lang = data.split(":", 1)[1]
+        if lang in LANGUAGES:
+            await asyncio.to_thread(update_user_settings, uid, {"language": lang})
+            await query.edit_message_text(f"✅ Luuqadda AI waxaa loo beddelay: <b>{LANGUAGES[lang]}</b>", parse_mode="HTML")
+        return
+
     if data.startswith("save_ans:"):
         token = data.split(":", 1)[1]
         item = SAVE_CACHE.get(token)
@@ -889,6 +1852,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "tags": "#AI",
                 },
             )
+            await asyncio.to_thread(award_xp_and_streak, uid, 10, 0, True)
             await query.edit_message_reply_markup(
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Waa la kaydiyay (E-Notes)", callback_data="noop")]])
             )
@@ -896,7 +1860,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"❌ Kaydinta way fashilantay: {e}")
         return
 
-    # Library browsing
     if data.startswith("lib_cls:"):
         cls = data.split(":", 1)[1]
         kb = InlineKeyboardMarkup([
@@ -907,10 +1870,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("lib_cat:"):
         _, cls, cat = data.split(":", 2)
-        rows = []
-        for i in range(0, len(SUBJECTS), 2):
-            pair = SUBJECTS[i:i + 2]
-            rows.append([InlineKeyboardButton(s, callback_data=f"lib_sub:{cls}:{cat}:{s}") for s in pair])
+        subjects = get_subjects()
+        rows = [
+            [InlineKeyboardButton(s, callback_data=f"lib_sub:{cls}:{cat}:{s}") for s in subjects[i:i + 2]]
+            for i in range(0, len(subjects), 2)
+        ]
         cat_label = "Buugaagta" if cat == "book" else "Imtixaanno Hore"
         return await query.edit_message_text(f"📚 <b>{cls} • {cat_label}</b>\nDooro maadada:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
 
@@ -941,7 +1905,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"❌ Dirista PDF-ka way fashilantay: {e}")
         return
 
-    # Admin /addpdf interactive picker
     if data.startswith("add_cls:") and uid == ADMIN_ID:
         cls = data.split(":", 1)[1]
         kb = InlineKeyboardMarkup([
@@ -952,10 +1915,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("add_cat:") and uid == ADMIN_ID:
         _, cls, cat = data.split(":", 2)
-        rows = []
-        for i in range(0, len(SUBJECTS), 2):
-            pair = SUBJECTS[i:i + 2]
-            rows.append([InlineKeyboardButton(s, callback_data=f"add_sub:{cls}:{cat}:{s}") for s in pair])
+        subjects = get_subjects()
+        rows = [
+            [InlineKeyboardButton(s, callback_data=f"add_sub:{cls}:{cat}:{s}") for s in subjects[i:i + 2]]
+            for i in range(0, len(subjects), 2)
+        ]
         return await query.edit_message_text(f"👑 <b>{cls}</b> — 3) Dooro Maadada:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
 
     if data.startswith("add_sub:") and uid == ADMIN_ID:
@@ -963,18 +1927,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         USER_FLOW[uid] = {"type": "addpdf", "class_name": cls, "category": cat, "subject": sub}
         return await query.edit_message_text(
             f"✅ Waxaad dooratay: <b>{cls} • {sub}</b> ({'Buug' if cat == 'book' else 'Imtixaan'}).\n\n"
-            f"📎 <b>Hadda ii soo dir faylka PDF-ka</b> (cinwaan gaar ah waxaad ku qori kartaa Caption-ka, ama magaca faylka ayaan qaadanayaa).\n"
+            f"📎 <b>Hadda ii soo dir faylka PDF-ka</b> (cinwaan gaar ah waxaad ku qori kartaa Caption-ka).\n"
             f"<i>(Si aad u joojiso dir /cancel)</i>",
             parse_mode="HTML",
         )
 
-    # Admin delete PDF
     if data.startswith("del_pdf:") and uid == ADMIN_ID:
         pid = int(data.split(":", 1)[1])
         await asyncio.to_thread(sb_request, "DELETE", "pdf_library", f"id=eq.{pid}")
         return await query.edit_message_text(f"🗑️ PDF #{pid} waa laga tirtiray Library-ga.")
 
-    # Admin approve / reject student submission
     if data.startswith(("sub_ok_book:", "sub_ok_exam:", "sub_no:")) and uid == ADMIN_ID:
         action, sid_str = data.split(":", 1)
         sid = int(sid_str)
@@ -995,12 +1957,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         category = "book" if action == "sub_ok_book" else "past_exam"
         try:
             cap = f"📚 {sub['class_name']} • {sub['subject']} | {sub['title']}"
-            if sub["file_type"] == "photo":
-                sent = await context.bot.send_photo(chat_id=CHANNEL_ID, photo=sub["file_id"], caption=cap)
-            else:
-                sent = await context.bot.send_document(chat_id=CHANNEL_ID, document=sub["file_id"], caption=cap)
+            sent_id = None
+            if CHANNEL_ID:
+                if sub["file_type"] == "photo":
+                    sent = await context.bot.send_photo(chat_id=CHANNEL_ID, photo=sub["file_id"], caption=cap)
+                else:
+                    sent = await context.bot.send_document(chat_id=CHANNEL_ID, document=sub["file_id"], caption=cap)
+                sent_id = sent.message_id
 
-            await asyncio.to_thread(
+            created_pdf = await asyncio.to_thread(
                 sb_request,
                 "POST",
                 "pdf_library",
@@ -1009,13 +1974,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "subject": sub["subject"],
                     "category": category,
                     "title": sub["title"],
-                    "channel_msg_id": sent.message_id,
+                    "channel_msg_id": sent_id,
                     "file_id": sub["file_id"],
                     "uploaded_by": sub["user_id"],
                 },
+                prefer="return=representation",
             )
             await asyncio.to_thread(sb_request, "PATCH", "pdf_submissions", f"id=eq.{sid}", payload={"status": "approved"})
             await query.edit_message_text(f"✅ Codsiga #{sid} waa la ansixiyay waxaana lagu daray Library-ga!")
+            if created_pdf:
+                notify_users_new_book(created_pdf[0])
             try:
                 await context.bot.send_message(sub["user_id"], f"🎉 Mahadsanid! Faylkii aad soo dirtay ({sub['title']}) waa la ansixiyay waxaana lagu daray PDF Library-ga.")
             except Exception:
@@ -1026,7 +1994,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== SUBMISSION & UPLOAD HELPERS ====================
 def parse_submission_caption(caption, default_title):
-    cls, sub, title = "Form 3", "Guud", default_title
+    classes = get_classes()
+    subjects = get_subjects()
+    cls, sub, title = classes[-1] if classes else "Form 4", "Guud", default_title
     if caption:
         parts = [p.strip() for p in caption.split("|") if p.strip()]
         if len(parts) >= 3:
@@ -1035,13 +2005,11 @@ def parse_submission_caption(caption, default_title):
             sub, title = parts[0], parts[1]
         elif len(parts) == 1:
             title = parts[0]
-    for c in CLASSES:
+    for c in classes:
         if c.lower() in cls.lower():
             cls = c
             break
-    else:
-        cls = "Form 3"
-    for s in SUBJECTS:
+    for s in subjects:
         if s.lower() in sub.lower() or s.lower() in title.lower():
             sub = s
             break
@@ -1091,21 +2059,17 @@ async def process_student_submission(update: Update, context: ContextTypes.DEFAU
         logger.error("Failed notifying admin: %s", e)
 
 
-# ==================== DOCUMENT, PHOTO & TEXT HANDLERS ====================
+# ==================== DOCUMENT, PHOTO, VOICE & TEXT HANDLERS ====================
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     doc = update.message.document
     flow = USER_FLOW.get(uid)
 
-    # Admin adding PDF to Library
     if uid == ADMIN_ID and flow and flow.get("type") == "addpdf":
         if not CHANNEL_ID:
             return await update.message.reply_text("❌ CHANNEL_ID lama dejin Render-ka.")
-        cls = flow["class_name"]
-        cat = flow["category"]
-        sub = flow["subject"]
+        cls, cat, sub = flow["class_name"], flow["category"], flow["subject"]
         title = (update.message.caption or "").strip() or (doc.file_name or f"{sub} {cls}").rsplit(".", 1)[0]
-
         try:
             copied = await context.bot.copy_message(
                 chat_id=CHANNEL_ID,
@@ -1113,7 +2077,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message_id=update.message.message_id,
                 caption=f"📚 {cls} • {sub} | {title}",
             )
-            await asyncio.to_thread(
+            created_pdf = await asyncio.to_thread(
                 sb_request,
                 "POST",
                 "pdf_library",
@@ -1126,26 +2090,54 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "file_id": doc.file_id,
                     "uploaded_by": uid,
                 },
+                prefer="return=representation",
             )
             USER_FLOW.pop(uid, None)
+            if created_pdf:
+                notify_users_new_book(created_pdf[0])
             await update.message.reply_text(
-                f"✅ <b>PDF-kii waa lagu daray Library-ga!</b>\n"
-                f"🏫 {cls} • {sub}\n📄 {html.escape(title)}\n\n"
-                f"Haddii aad mid kale ku darayso dir <b>/addpdf</b>.",
+                f"✅ <b>PDF-kii waa lagu daray Library-ga!</b>\n🏫 {cls} • {sub}\n📄 {html.escape(title)}\n\nMid kale? Dir <b>/addpdf</b>.",
                 parse_mode="HTML",
             )
         except Exception as e:
-            await update.message.reply_text(f"❌ Qalad gelinta Channel-ka ah: {e}\nHubi in bot-ku Admin ka yahay Channel-ka.")
+            await update.message.reply_text(f"❌ Qalad gelinta Channel-ka ah: {e}")
         return
 
-    # Student submission
     if flow and flow.get("type") == "submit":
         return await process_student_submission(update, context, doc.file_id, "document", doc.file_name or "Buug PDF")
 
+    if (doc.mime_type or "").lower() == "application/pdf":
+        if doc.file_size and doc.file_size > 10 * 1024 * 1024:
+            return await update.message.reply_text("⚠️ PDF-kan wuu ka weyn yahay 10MB. Soo dir qayb ka yar, ama isticmaal /submit si Library-ga loogu daro.")
+        if uid in ACTIVE_USERS:
+            return await update.message.reply_text("⏳ Fadlan sug inta hawshii hore dhammaanayso!")
+        ACTIVE_USERS.add(uid)
+        wait_msg = await update.message.reply_text("📄 PDF-ka ayaan akhrinayaa oo Notes Af-Soomaali ah ka soo saarayaa...")
+        try:
+            settings = await asyncio.to_thread(get_or_create_settings, uid)
+            tg_file = await context.bot.get_file(doc.file_id)
+            pdf_bytes = bytes(await tg_file.download_as_bytearray())
+            caption = (update.message.caption or "").strip()
+            answer = await asyncio.to_thread(
+                call_gemini, uid, caption, pdf_bytes, "application/pdf",
+                settings.get("mode", "somali"), settings.get("language", "so"),
+            )
+            subject = extract_subject_from_answer(answer)
+            title = caption[:70] if caption else f"PDF Notes: {(doc.file_name or subject)[:55]}"
+            token = cache_answer_for_save(uid, subject, title, answer)
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("💾 Kaydi Notes (E-Notes)", callback_data=f"save_ans:{token}")]])
+            await wait_msg.delete()
+            await send_long_text(update.message, answer, reply_markup=kb)
+        except Exception as e:
+            await wait_msg.edit_text(f"❌ {e}")
+        finally:
+            ACTIVE_USERS.discard(uid)
+        return
+
     if uid == ADMIN_ID:
-        await update.message.reply_text("👑 Si aad PDF-kan Library-ga ugu darto, horta dir <b>/addpdf</b>.", parse_mode="HTML")
+        await update.message.reply_text("👑 Si aad PDF Library-ga ugu darto, horta dir <b>/addpdf</b>.", parse_mode="HTML")
     else:
-        await update.message.reply_text("📤 Haddii aad rabto inaad buug/imtixaan soo gudbiso, horta dir <b>/submit</b>.", parse_mode="HTML")
+        await update.message.reply_text("📤 Si aad buug/imtixaan u soo gudbiso, horta dir <b>/submit</b>.", parse_mode="HTML")
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1160,24 +2152,57 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("⏳ Fadlan sug inta jawaabtii hore dhammaanayso!")
 
     ACTIVE_USERS.add(uid)
-    wait_msg = await update.message.reply_text("🔎 Sawirka ayaan akhrinayaa oo xallinayaa...")
+    wait_msg = await update.message.reply_text("🔎 Sawirka shaqada guriga ayaan akhrinayaa oo xallinayaa...")
     try:
         settings = await asyncio.to_thread(get_or_create_settings, uid)
-        mode = settings.get("mode", "balanced")
         tg_file = await context.bot.get_file(photo.file_id)
         img_bytes = bytes(await tg_file.download_as_bytearray())
         caption = (update.message.caption or "").strip()
 
-        answer = await asyncio.to_thread(call_gemini, uid, caption, img_bytes, "image/jpeg", mode)
+        answer = await asyncio.to_thread(
+            call_gemini, uid, caption, img_bytes, "image/jpeg",
+            settings.get("mode", "balanced"), settings.get("language", "so"), True,
+        )
         subject = extract_subject_from_answer(answer)
-        title = caption[:70] if caption else f"{subject} — Jawaab Sawir"
+        title = caption[:70] if caption else f"{subject} — Xallinta Sawirka"
         token = cache_answer_for_save(uid, subject, title, answer)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("💾 Kaydi Jawaabta (E-Notes)", callback_data=f"save_ans:{token}")]])
 
         await wait_msg.delete()
         await send_long_text(update.message, answer, reply_markup=kb)
     except Exception as e:
-        await wait_msg.edit_text(f"❌ Qalad: {e}")
+        await wait_msg.edit_text(f"❌ {e}")
+    finally:
+        ACTIVE_USERS.discard(uid)
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid in ACTIVE_USERS:
+        return await update.message.reply_text("⏳ Fadlan sug inta jawaabtii hore dhammaanayso!")
+
+    voice = update.message.voice or update.message.audio
+    if not voice:
+        return
+    ACTIVE_USERS.add(uid)
+    wait_msg = await update.message.reply_text("🎙️ Codkaaga ayaan dhegaysanayaa oo ka jawaabayaa...")
+    try:
+        settings = await asyncio.to_thread(get_or_create_settings, uid)
+        tg_file = await context.bot.get_file(voice.file_id)
+        audio_bytes = bytes(await tg_file.download_as_bytearray())
+        mime = getattr(voice, "mime_type", None) or "audio/ogg"
+        answer = await asyncio.to_thread(
+            call_gemini, uid, "", audio_bytes, mime,
+            settings.get("mode", "balanced"), settings.get("language", "so"),
+        )
+        subject = extract_subject_from_answer(answer)
+        token = cache_answer_for_save(uid, subject, f"{subject} — Su'aal Cod ah", answer)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("💾 Kaydi Jawaabta (E-Notes)", callback_data=f"save_ans:{token}")]])
+
+        await wait_msg.delete()
+        await send_long_text(update.message, answer, reply_markup=kb)
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ {e}")
     finally:
         ACTIVE_USERS.discard(uid)
 
@@ -1188,10 +2213,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    # Quick PDF request shortcut (e.g. "ii soo dir pdf biology")
     low = text.lower()
     if any(w in low for w in ("pdf", "buug", "book", "imtixaan")):
-        matched_sub = next((s for s in SUBJECTS if s.lower() in low), None)
+        matched_sub = next((s for s in get_subjects() if s.lower() in low), None)
         if matched_sub:
             items = await asyncio.to_thread(
                 sb_request, "GET", "pdf_library", f"subject=eq.{quote(matched_sub)}&order=created_at.desc&limit=10"
@@ -1214,8 +2238,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     wait_msg = await update.message.reply_text("🧠 Waan ka fikirayaa...")
     try:
         settings = await asyncio.to_thread(get_or_create_settings, uid)
-        mode = settings.get("mode", "balanced")
-        answer = await asyncio.to_thread(call_gemini, uid, text, None, "image/jpeg", mode)
+        answer = await asyncio.to_thread(
+            call_gemini, uid, text, None, "image/jpeg",
+            settings.get("mode", "balanced"), settings.get("language", "so"),
+        )
         subject = extract_subject_from_answer(answer)
         token = cache_answer_for_save(uid, subject, text[:70], answer)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("💾 Kaydi Jawaabta (E-Notes)", callback_data=f"save_ans:{token}")]])
@@ -1223,7 +2249,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await wait_msg.delete()
         await send_long_text(update.message, answer, reply_markup=kb)
     except Exception as e:
-        await wait_msg.edit_text(f"❌ Qalad: {e}")
+        await wait_msg.edit_text(f"❌ {e}")
     finally:
         ACTIVE_USERS.discard(uid)
 
@@ -1234,10 +2260,13 @@ def main():
         raise RuntimeError("TELEGRAM_TOKEN ma jiro!")
 
     threading.Thread(target=start_web_server, daemon=True).start()
+    threading.Thread(target=notification_scheduler_loop, daemon=True).start()
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("mode", cmd_mode))
+    app.add_handler(CommandHandler("lang", cmd_lang))
+    app.add_handler(CommandHandler("notify", cmd_notify))
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("scores", cmd_scores))
@@ -1249,9 +2278,10 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    logger.info("Mahad AI E-Note & Grade bot started!")
+    logger.info("Mahad AI E-Note & Grade v2 started!")
     app.run_polling(drop_pending_updates=True)
 
 
